@@ -1,0 +1,4 @@
+Electrolyte,Conductivity_298K(mS cm^-1),Ea(eV),Retention_500cyc(%),Oxidation_Window(V)
+Li3InCl4.2Br1.5F0.3,11.8,0.21,95.4%,4.55
+Li3InCl4.5Br1.5,8.6,0.25,91.2%,4.25
+Li3InCl6_Baseline,1.9,0.36,81.7%,4.20

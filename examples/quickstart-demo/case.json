@@ -1,0 +1,19 @@
+{
+  "case_id": "SYNTH-HALIDE-SSE-DEMO",
+  "audience": "固态电池专题评审组",
+  "duration_minutes": 8,
+  "slide_budget": [6, 7],
+  "language": "zh-CN",
+  "task_instruction": "合成最小调用示例（非正式评测案例）：基于 study_notes.md 与 electrolyte_metrics.csv，生成 6 页面向固态电池评审组的中文学术演示文稿，要求通过原生表格完整保留未取整离子电导率与循环保持率数值，交付可编辑 deck.pptx、渲染预览、独立讲稿、逐页证据映射与紧凑 result.json。",
+  "output_contract": {
+    "case_id": "",
+    "status": "",
+    "slide_outline": "页级主张结构与角色分配",
+    "editable_source": "可编辑 deck.pptx 源文件记录",
+    "export_artifact": "PDF/PNG 预览与讲稿导出清单",
+    "page_evidence_map": "逐页原文证据定位与原句映射",
+    "render_and_version_log": "渲染器状态与版本差分记录",
+    "compliance_checks": "OOXML 几何、对比度与数值守恒核验",
+    "exceptions": "异常与边界说明（无异常为空数组）"
+  }
+}

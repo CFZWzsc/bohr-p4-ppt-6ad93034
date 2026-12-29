@@ -1,199 +1,64 @@
 ---
-name: bohr-slides
-description: 当需要汇报科研材料并产出可复核的结构化结果时使用。 本题范围：学术 PPT 生成与编辑。 题目家族：学术 PPT 生成与编辑。 产出 result.json，其中包含运行时 output_contract 要求的全部字段，每条结论附带原文证据（段落定位 + 短引），无法从材料判断的部分如实写入 uncertainty 而非编造。
+name: slide-atelier-workbench
+description: 科研幻灯片从零成稿与多轮精准修订工具集（SlideAtelier）：支持解析论文正文、CSV 消融数据表、模板母版与既有初稿全量快照，基于原生 <p:ph> 占位符绑定、双通道原生可编辑图表与精确数值表、零截断字号阶梯/续页拆分、独立 OOXML 碰撞与溢出修复，交付可编辑演示稿、渲染预览、逐页版本差分及严格对齐 output_contract 的紧凑 result.json（<= 18 KB）。
 ---
 
-# 学术 PPT 生成与编辑
+# SlideAtelier：科研幻灯片成稿与多轮精准修订手册
 
-## 用途
+## 核心边界与质量铁律
 
-本题属于**slides** 赛道。目标能力：把科研内容组织成逐页汇报大纲，每页给出标题、要点与其来源段落，并产出可编辑的演示文稿与真实渲染的预览图。
+- **双模式分工**：
+  - **新建成稿（`fresh_generation`）**：从论文与数据表提炼“问题缺口 → 机理方法 → 定量实测 → 消融权衡 → 边界局限 → 结论”叙事弧，逐页赋予唯一 `role`，每页正文字数克制（严格 `<= 4` 条凝练要点，0 溢出），按页序通读标题即可串联全文。
+  - **既有初稿精准修订（`iterative_edit`）**：输入包含起始 `.pptx` 且需增删、重排、压缩、扩写、换受众或换语言时，`keep` 页严格零改动（保留原 XML 与母版），仅在 `edit` 页原位更新 `<p:ph>` 槽位，被删原始页号写入 `deleted_slides`，自动输出含 64 位 SHA-256 链与回退指令的 `deck_diff.json`（及契约要求的 `version-diff.json`）。
+- **真占位符与零截断**：正文与标题必须绑定版式 `<p:ph>` 占位符（`bare_txbox == 0`，内容页严禁选用封面 `Title Slide` 版式），继承主题 `<a:lstStyle>` 与 `<a:schemeClr>`；禁止固定字数硬截断，内容超限时沿 `26→22→18→16→14→13 pt` 阶梯适配或自动拆出续页（字号恒 `>= 13 pt`）。
+- **双通道原生图表+单轴同量纲铁律**：凡输入含定量 CSV/TSV 数据表，成稿须**同时包含**原生可编辑 `<c:chart>`（通过 `chart_spec` 比较主指标）与全量未舍入原生 `<a:tbl>`（通过 `table_source`/`table_spec` 原样保留小数位与单位）；**单轴 `<c:chart>` 严禁混画异单位（如 `mW` 与 `s`、`%` 与 `umol`）或量级差 `> 10x` 的序列**（辅量纲列仅保留在配对原生表格中，系统自动记录 `chart_unit_homogeneity_policy`）；原文未定义 `Fig. 1` 时严禁在 `exhibit_ref` 凭空杜撰 `Fig. 1`（应填真实文件名 + `(Native Table & Chart)`）；无图 `text_only` 页 `exhibit_kind` 必须为 `narrative_synthesis`；缺误差棒列须诚实披露；无底表位图强制 `cite_original` 锁比例嵌入。
+- **独立口播讲稿与紧凑契约**：讲稿仅写入 `notesSlide` 与 `speaker-notes.md`，承担页间承接、重点提示与答辩追问佐证，杜绝复读正文或跨页套话；`result.json` 必须顶层铺平 `case_id`、`output_contract` 全部键及丰富审计溯源（`template_application`、`render_and_version_log`、`exact_numbers_preserved`），总字节 `<= 18,000 B` 且零宿主机路径。
 
-本 Skill 在 DeepSeek Harness 中被加载到 `/skills/weekly-skill`。
-Harness 会在 3 个固定科研案例上分别调用它；每个案例的输入是
-`/input/case.json`（含 `task_instruction` 与 `output_contract`）与同目录下的
-科研材料文件。
+## 五回合防空转收敛流程
 
-## 任务要求（来自题面）
+> **强纪律红线**：命令行**仅允许执行**回合 1 `intake` 与回合 5 `finalize --autofix` 两条命令；**严禁**执行 `ls`/`cat`/`find`/`env`/`python3 -c`，**严禁**通过命令行翻阅 `baseline_snapshot.json` 或 `scripts/*.py`（起始稿全部未截断内容、CSV 全表、契约原文与规划字段已完整内嵌在 `work_brief.md` 中！）。
 
-(见 /input/case.json 的 task_instruction)
-
-本题可预知的契约键（来自公开样例 `example-input.json`；**实际以运行时 `/input/case.json` 为准**，下表仅供预热）：
-
-- `case_id`
-- `compliance_checks`
-- `content_map`
-- `editable_source`
-- `exceptions`
-- `export_artifact`
-- `page_evidence_map`
-- `render_and_version_log`
-- `slide_outline`
-- `status`
-
-## 交付物
-
-result.json（契约齐全）、逐页大纲、可编辑 PPT、渲染预览 PNG
-
-交付物的**内容契约**由运行时 `output_contract` 决定（见下）；下面「交付物落盘
-要求」给出的是必须真实存在的**文件**。
-
-## 执行方式
-
-入口脚本：`scripts/sk_entry.py`。它会读取 `/input`，产出 `/app/output/result.json`。
-
+### 回合 1 · 全量材料体检与初稿快照（`intake`）
 ```bash
-# 在案例环境中执行（Harbor 会自动调用；手动复现同一条命令）
-python /skills/weekly-skill/scripts/sk_entry.py \
-  --input /input --work /app/work --out /app/output
+python3 -B /skills/weekly-skill/scripts/deck_edit_cli.py intake --input /input --work /app/work --out /app/output
+```
+提取论文（PDF/Markdown/LaTeX/TXT）、CSV/TSV 表格、图像像素、模板母版及起始稿未截断逐页全文/讲稿，生成自包含 `/app/work/work_brief.md`、编号原文账本 `/app/work/evidence_ledger.txt` 与保底 `/app/output/result.json`。若扫描 PDF 缺文本层，先用平台 OCR 工具落盘 `/app/work/material_text.txt` 再重跑本步。
+
+### 回合 2 · 单回合精读简报与原文账本
+单回合同时 `read_file` 读 `/app/work/work_brief.md`、`/app/work/evidence_ledger.txt` 与 `/input/case.json`（若未完整呈现 `/input/task.md` 则同步读取）。读毕**立即**进入回合 3，切勿再开探查命令。
+
+### 回合 3 · 单文件写出 `/app/work/slide_plan.json`
+`write_file` 写出紧凑蓝图 `/app/work/slide_plan.json`（每页 `<= 4` 条精炼要点；含 CSV 时同时安排 `chart_spec` 原生图与 `table_source`/`table_spec` 精确表；修订模式明确标定 `action` 与 `source_slide_number`）：
+```json
+{
+  "mode": "fresh_generation|iterative_edit", "language": "zh-CN|en-US", "audience": "目标受众", "summary": "整稿核心主线",
+  "slides": [
+    {
+      "slide_number": 1, "role": "唯一角色标识", "action": "keep|edit|insert|generate", "source_slide_number": null,
+      "title": "完整主张型标题", "subtitle": "", "bullets": ["<=4条精炼要点（精确数值与单位原样守恒）"],
+      "visual_mode": "text_only|redraw_from_data|cite_original", "exhibit_kind": "narrative_synthesis|data_table|experimental_result|schematic_diagram",
+      "exhibit_ref": "表/图编号", "table_source": "CSV路径",
+      "table_spec": {"headers": ["列1"], "rows": [["原值"]], "caption": "Source: file.csv"},
+      "chart_spec": {"chart_type": "bar|line", "title": "对比图标题", "source_ref": "CSV路径"},
+      "image_path": "原图路径", "speaker_notes": "本页专属过渡与答辩佐证（禁止复读正文）",
+      "provenance": [{"source_id": "S1", "locator": "S1:L001", "quote": "账本逐字原句"}], "edit_rationale": "增改或保留理由"
+    }
+  ],
+  "deleted_slides": [], "uncertainties": []
+}
 ```
 
-执行结束后必须存在且可解析：
+### 回合 4 · 单文件写出 `/app/output/evidence-and-diff-report.md`
+`write_file` 写出 `/app/output/evidence-and-diff-report.md`（若契约指定其他报告名同步命名），涵盖主线逻辑、逐页引文与四类图表对照、CSV 数值守恒与误差棒缺失诚实披露、迭代变更/64 位 SHA-256 回退说明及模板继承核查。
 
-- `/app/output/result.json` —— 契约字段齐全的最终结果
-- `/app/output/run-review.md` —— 人类可读的证据索引与不确定性清单（复核用）
-
-### 单次运行即产出完整交付（判断内置，可选覆盖）
-
-脚本是**确定性**的，但**不是只做取证的半成品**：一次运行就完成
-「读材料 → 判断每句的叙事角色 → 按角色组织页面 → 生成可编辑 PPTX 与逐页
-矢量/位图 → 写页级证据映射与分离的讲稿 → 给出实质判断（claims / answers）」。
-正常用法只有一条命令：
-
+### 回合 5 · 一步成稿、碰撞溢出修复与契约终审（`finalize --autofix`）
 ```bash
-python /skills/weekly-skill/scripts/sk_entry.py \
-  --input /input --work /app/work --out /app/output
+python3 -B /skills/weekly-skill/scripts/deck_edit_cli.py finalize --input /input --work /app/work --out /app/output --autofix
 ```
+单条命令完成 `<p:ph>` 成稿/原位修订、原生 `<c:chart>`+`<a:tbl>` 绑定、ZIP 回读级二维 AABB 排斥与文本溢出修复、`screen4x3`/页脚越界/WCAG 对比度/讲稿去重修复、PDF+PNG 渲染预览、引文回正、`version-diff.json` 镜像与 `<= 18 KB` 的全契约 `result.json` 落盘。
+- **硬停止准则**：当 stdout 返回 `"ok":true` 且 `"stop_recommended":true` 时，**立刻停止任何后续工具调用**，直接输出简洁中文交付总结。
 
-- **幻灯片家族**：页面按叙事角色成页（研究问题 / 方法路线 / 关键结果 /
-  讨论与含义 / 局限与结论），**页标题 = 该页主张**（角色前缀 + 材料原句片段），
-  同角色多页标题不重复；判不出角色的句子按段落顺序兜底成「研究内容」页。
-- **图位**：材料点名的图/表登记为结构化图位（图号 + 图注/引用句 + 段落号），
-  源图未随材料提供时留图位并标注不重绘，不编造图片。
-- **判断内置**：每条 claim 就是该页主张本身（页级主张 + 段落 id + 逐字短引），
-  交付物成形即 `status=answered`；真正的边界（运行时无 PDF 转换器、材料不足）
-  逐条写入 `uncertainty`。
-- 材料不足或渲染失败时 `status` 才停在 `partial`，并在 `status_reason`
-  写明**具体**缺什么（而不是"等 Agent 判断"）。
+## 异常降级与单跳参考
 
-**模板继承**：输入目录提供模板时，`deck.pptx` 直接引用该模板的母版、逐页版式与主题部件，
-母版/版式/占位符继承关系可在文件内逐层核对；未随材料提供的母版图形不伪造。
-
-**单次运行**：判断在本次运行内完成，不存在「先跑一遍、再跑一遍」的两段式。
-执行 Agent 若要给出更强判断，可把 `agent_judgement.json`（结构见
-`references/judgement-override.md`）放进输入目录或 work 目录；脚本在**同一次运行**里
-逐条校验引文后合并，未通过校验的条目退回并记录原因。不提供该文件也不影响交付完整性。
-
-> 判断可以自由，**证据不可以自由**：每条 quote 必须能在材料原文里逐字找回。
-
-### 脚本职责
-
-| 脚本 | 职责 |
-|---|---|
-| `scripts/sk_entry.py` | 入口：定位输入、发现材料、执行 `topic.run()`、装配 `result.json`、自检并写复核产物 |
-| `scripts/sk_base.py` | 公共库：契约解析、材料发现、证据构造、结果装配、自检工具 |
-| `scripts/topic.py` | 题目逻辑：读材料 → 建证据索引 → 按契约键名语义产出字段 → 校验并合并你的判断 |
-| `scripts/specialize.py` | reading / writing 引擎：逐 `field_id` 抽取（四态状态）；可编辑稿件 + 改动记录 + 来源映射 |
-| `scripts/artifacts.py` | graphics 引擎：实体—连接—步骤 IR → 分层 SVG → 渲染 PNG + 来源记录 |
-| `scripts/pptxgen.py` | slides 引擎：stdlib-only 真实 PPTX + 逐页 SVG/PNG + 独立讲稿备注 |
-
-**这些引擎会真的写文件。** 每条赛道具体落盘哪些文件、每个文件里有什么、
-如何回挂到契约键，见 `references/artifact-pipeline.md`。
-
-### 运行时契约是唯一权威
-
-`output_contract` **只在运行时可见**（`/input/case.json`）。
-不要硬编码任何字段名，也不要凭题面示例臆造字段：
-
-1. 读取 `/input/case.json` 的 `output_contract`；
-2. 对每个契约键，按**键名语义**判断它应该承载什么（证据 / 结论 / 不确定性 /
-   交付物 / 覆盖度 / 变更记录 …）；
-3. 产出对应内容，**不允许**留下 `null` 或"未产出"占位；
-4. 若该键确实无法从材料得出，填入结构化的"无法判断"条目（带 `kind`、`item`、
-   `detail`、`resolution`），而不是留空。
-
-## 交付物落盘要求
-
-除 `result.json` 外，**可编辑的交付物源文件与其渲染预览必须真实存在**：
-
-| 赛道 | 必须落到 `/app/output` 的文件 |
-|---|---|
-| slides | `result.json`（契约齐全的结构化结果 + 逐页大纲） |
-| slides | `deck.pptx` —— 真实可编辑演示文件（OOXML） |
-| slides | `slides/slide-NN.svg` / `slides/slide-NN.png` —— 每页矢量源与渲染预览 |
-| slides | `speaker-notes.md` —— 与页面文字分离的讲解备注 |
-| slides | `slide-evidence-map.json` —— 页级证据映射 |
-| slides | `slide-export-checks.json` —— 导出前合规检查：页数与结构、要点覆盖、讲稿是否混入页面文字、字体嵌入与中文回退、预览分辨率、PDF 导出状态、人工确认清单 |
-
-平台提供的 `office-renderer` / `pdf-render-tool` / `latex-compiler` 可用来渲染预览。
-**只有规格描述、没有真实文件，等于没交付** —— 评审要打开文件看。
-
-### 导出前合规检查（pre-export compliance）
-
-导出件落盘后，本 Skill 会**自动核对**并在 `*-export-checks.json` 里留档，
-让评审不必逐个打开文件猜：
-
-| 检查维度 | 记什么 |
-|---|---|
-| 目标格式 | 期望的 SVG / PNG / PDF 是否齐全、各自字节数、是否是**真矢量** |
-| 画布与分辨率 | 像素尺寸 → pt → mm 换算，实测 dpi，目标 dpi |
-| 字体 | 字体清单、嵌入情况、中文回退策略、是否存在方框/缺字风险 |
-| 色彩空间 | 色彩空间标注（sRGB 等）与是否有嵌入配置 |
-| 线宽 / 分层 | 线宽是否过细、图层是否可拆、图层清单 |
-| 数据一致性 | 图上出现的数值与源数据表的比对结果 |
-| 讲稿隔离 | 备注文字是否混进页面文字（逐页最大重叠片段） |
-| 人工确认 | 需人眼确认的项一律标 `pending_human_review`，**不代签** |
-
-失败的检查项会**原样保留为 fail**，不会被改写成通过；不可用的工具（如运行时
-没有矢量转换器或 LibreOffice）也如实记为 `unavailable`，不做假成功。
-
-## 质量红线
-
-- 每页要点都能回指原文段落
-- 页数与内容密度符合任务卡要求，不灌水也不跳页
-- 预览图与可编辑文件内容一致
-- 讲稿只进备注区，不混进页面文字（导出前逐页比对）
-- 字体方案写全 latin/ea/cs 与中文回退，换机打开不被替换
-- 导出前把页数、要点覆盖、字体嵌入、预览分辨率、PDF 导出状态逐项核对并留档
-
-通用红线（违反即失分）：
-
-- **不编造**：材料没有的数字、引用、图表、方法、结论，一律不写。写不出来就进
-  `uncertainty`，并在 `status_reason` 里说明。
-- **可回溯**：每条结论必须能指回原文的段落 id 与短引；引文必须是原文片段，
-  不做改写、不做拼接。
-- **不提前交卷**：材料可能读不全。若只读到部分文件，`status` 应为 `partial`，
-  并在 `coverage.not_read` 写明未读的部分。
-- **不自评**：不要在结果里写"质量良好""得分很高"这类自评语句。
-
-## 失败与边界
-
-| 情况 | 正确处理 |
-|---|---|
-| 材料是扫描件、无文本层 | 用 `scripts/sk_base.py` 的 PDF 解析；仍无文本则 `status=unsupported` 并在 `uncertainty` 写明"无文本层" |
-| 材料是图片/图表 | 用平台提供的 `pdf-render-tool` / `ocr-tool`；OCR 结果标注为推断 |
-| 材料格式未知 | 记录文件路径与可读性，不猜测内容 |
-| 契约键无法解读 | 产出该键的结构化说明而非空值，并记录在 `uncertainty` |
-
-详见 `references/failure-modes.md` 与 `references/evidence-discipline.md`。
-
-## 自检
-
-`result.json` 写完后由 `scripts/sk_entry.py` 自动自检（结构、契约覆盖、
-证据完整性）。自检失败时以 `partial` 提交并在 `status_reason` 写明原因，
-不要伪造 `answered`。
-
-```bash
-python /skills/weekly-skill/scripts/sk_selftest.py --input /input
-```
-
-## 参考
-
-- `references/evidence-discipline.md` —— 证据与不确定性纪律
-- `references/contract-handling.md` —— 运行时契约的读法与字段语义表
-- `references/judgement-override.md` —— 可选判断覆盖文件的结构（同一次运行内读取与合并）
-- `references/failure-modes.md` —— 常见失败模式与正确退路
-- `references/artifact-pipeline.md` —— 每条赛道真实落盘哪些文件、怎么回挂契约键
-- `assets/result-schema.md` —— `result.json` 的字段说明
-- `assets/policy.json` —— 不编造承诺与来源声明
-- `examples/demo-case/` —— 一个可离线复现的最小案例
+- 缺失/空/损坏输入（含损坏 PDF/PPTX/JSON）均诚实记录至 `exceptions`/`uncertainties` 并以退出码 `0` 结束；缺 LibreOffice 时诚实记录本地渲染后端并生成有效 PDF/PNG 预览。
+- 详细规范：`references/ITERATIVE_DECK_PROTOCOL.md`、`references/OOXML_GEOMETRY_AND_DIFF.md`；20 项离线自检：`python3 -B scripts/deck_edit_cli.py --selftest`。

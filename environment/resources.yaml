@@ -1,72 +1,54 @@
-# Resource entry point for the evaluator.
-# All paths are relative to the directory that contains SKILL.md.
 skill:
-  name: bohr-slides
+  name: slide-atelier-workbench
   version: 1.0.0
   entry: SKILL.md
   license: MIT
 
 runtime:
   python: ">=3.10"
-  notes: "Standard library only. No third-party package is required: the bundled scripts parse PDF text layers with a dependency-free parser and fall back to reporting an honest status when no text layer exists."
-  optional_packages: []
+  pure_stdlib_fallback: true
+  optional_python_libraries:
+    - name: python-pptx
+      role: "Native <p:ph> template inheritance, surgical in-place slide editing, native <a:tbl>/<c:chart> creation (pure-stdlib OOXML ZIP fallback when absent)"
+    - name: PyMuPDF (fitz)
+      role: "PDF text extraction and 150 DPI PDF-to-PNG preview rasterization"
+    - name: pypdf
+      role: "Secondary PDF text extraction backend"
+    - name: Pillow (PIL)
+      role: "Image pixel probing, non-blank preview verification, and XML-driven PNG/PDF fallback renderer"
+  optional_system_binaries:
+    - soffice / libreoffice
+    - pdftoppm
+    - pdftotext
 
-bundled:
-  scripts:
-    - scripts/sk_entry.py
-    - scripts/sk_base.py
-    - scripts/topic.py
-    - scripts/artifacts.py
-    - scripts/pptxgen.py
-    - scripts/specialize.py
-    - scripts/sk_selftest.py
-  assets:
-    - assets/result-schema.md
-    - assets/contract-aliases.json
-    - assets/policy.json
+package_files:
+  entrypoint: scripts/deck_edit_cli.py
+  modules:
+    - scripts/slide_atelier/__init__.py
+    - scripts/slide_atelier/context_ingestor.py
+    - scripts/slide_atelier/slot_composer.py
+    - scripts/slide_atelier/ooxml_inspector.py
+    - scripts/slide_atelier/contract_exporter.py
   references:
-    - references/evidence-discipline.md
-    - references/contract-handling.md
-    - references/two-phase-workflow.md
-    - references/failure-modes.md
-    - references/artifact-pipeline.md
+    - references/ITERATIVE_DECK_PROTOCOL.md
+    - references/OOXML_GEOMETRY_AND_DIFF.md
   examples:
-    - examples/demo-case
-    - examples/quickstart.md
+    - examples/quickstart-demo/case.json
+    - examples/quickstart-demo/task.md
+    - examples/quickstart-demo/study_notes.md
+    - examples/quickstart-demo/electrolyte_metrics.csv
 
-io:
+io_paths:
   input: /input
   work: /app/work
   output: /app/output
-  required_output_files:
-    - result.json
-  review_artefacts:
-    - run-review.md
-  produced_artifacts:
-    - result.json
-    - run-review.md
+  outputs:
     - deck.pptx
+    - deck.pdf
+    - previews/slide_NN.png
     - speaker-notes.md
-    - slide-evidence-map.json
-    - slide-export-checks.json
-    - slides/slide-NN.svg
-    - slides/slide-NN.png
-  entry_script: scripts/sk_entry.py
-  entry_url: skill://scripts/sk_entry.py
-  # 两阶段工作流：脚本取证 → 执行 Agent 判断 → 脚本校验合并。
-  # work_files 由脚本产出或读取，output_files 由执行 Agent 落盘。
-  work_files:
-    - agent_tasks.json
-    - agent_judgement.json
-  workflow:
-    phases: 2
-    stage_1: scripts/sk_entry.py writes /app/output/result.json and /app/work/agent_tasks.json
-    stage_2: the executing agent writes /app/work/agent_judgement.json, then re-runs scripts/sk_entry.py
-    merge_gate: every evidence quote in the judgement file is verified verbatim against the material before it is accepted
-
-constraints:
-  text_files_max: 50
-  per_file_bytes_max: 512000
-  total_bytes_max: 2097152
-  symlinks: false
-  prepared_answers: false
+    - deck_diff.json
+    - evidence-map.json
+    - deck_audit.json
+    - evidence-and-diff-report.md
+    - result.json
