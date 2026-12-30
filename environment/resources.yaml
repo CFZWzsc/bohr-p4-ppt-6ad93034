@@ -1,6 +1,6 @@
 skill:
   name: slide-atelier-workbench
-  version: 1.0.0
+  version: 2.0.0
   entry: SKILL.md
   license: MIT
 
@@ -11,7 +11,7 @@ runtime:
     - name: python-pptx
       role: "Native <p:ph> template inheritance, surgical in-place slide editing, native <a:tbl>/<c:chart> creation (pure-stdlib OOXML ZIP fallback when absent)"
     - name: PyMuPDF (fitz)
-      role: "PDF text extraction and 150 DPI PDF-to-PNG preview rasterization"
+      role: "PDF text + embedded figure extraction and 150 DPI PDF-to-PNG preview rasterization"
     - name: pypdf
       role: "Secondary PDF text extraction backend"
     - name: Pillow (PIL)
@@ -20,6 +20,7 @@ runtime:
     - soffice / libreoffice
     - pdftoppm
     - pdftotext
+    - fc-list
 
 package_files:
   entrypoint: scripts/deck_edit_cli.py
@@ -47,8 +48,8 @@ io_paths:
     - deck.pdf
     - previews/slide_NN.png
     - speaker-notes.md
-    - deck_diff.json
-    - evidence-map.json
-    - deck_audit.json
+    - deck_diff.json (or version-diff.json / edit-log.json per output_contract)
+    - evidence-map.json (or evidence-links.json / slide-evidence-map.json per output_contract)
+    - deck_audit.json (or export-verification.json / slide-export-checks.json per output_contract)
     - evidence-and-diff-report.md
     - result.json

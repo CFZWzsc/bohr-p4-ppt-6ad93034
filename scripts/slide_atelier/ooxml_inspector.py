@@ -14,19 +14,28 @@ from . import (
     AuditFinding,
     CanvasBox,
     EMU_PER_IN,
+    MAX_BULLETS_PER_SLIDE,
+    MAX_SLIDE_AREA_OCCUPANCY,
+    MAX_WORDS_PER_SLIDE,
     MIN_FONT_PT,
+    MIN_WCAG_BODY_CONTRAST,
+    MIN_WCAG_LARGE_CONTRAST,
     NS_A,
+    NS_C,
     NS_P,
     NS_R,
     WIDE_CX,
     WIDE_CY,
+    has_mid_word_truncation,
     qn,
+    weighted_word_count,
 )
 from .context_ingestor import _collect_placeholders, _extract_xfrm_box, _read_rels_map
 from .slot_composer import NotesSynthesizer, TextFitCalculator
 
 for _pfx, _uri in (
     ("a", NS_A),
+    ("c", NS_C),
     ("p", NS_P),
     ("r", NS_R),
 ):
@@ -297,6 +306,134 @@ class GeometryRepulsionSolver:
         return oob_fixes, overlap_fixes
 
 
+class SlideVisualDensityAuditor:
+    """Computes effective slide visual area occupancy, title quality, and chart/table WCAG 2.1 contrast."""
+
+    _GENERIC_TITLE_RE = re.compile(
+        r"^(?:introduction|background|method|methods|methodology|results|discussion|conclusion|conclusions|"
+        r"summary|overview|abstract|appendix|references|slide\s*\d+|"
+        r"引言|背景|研究背景|方法|实验|结果|实验结果|讨论|结论|总结|概述|附录|参考文献)$",
+        re.IGNORECASE,
+    )
+
+    @classmethod
+    def is_generic_stub_title(cls, title: str) -> bool:
+        clean = re.sub(r"\s+", " ", (title or "").strip())
+        if len(clean) < 4:
+            return True
+        return bool(cls._GENERIC_TITLE_RE.match(clean))
+
+    @staticmethod
+    def compute_area_occupancy(
+        elements: list[SceneElement],
+        sld_cx: int,
+        sld_cy: int,
+        est_height_fn: Any,
+    ) -> float:
+        """Compute union foreground area occupancy on a 60x34 canvas grid using rendered text footprints."""
+        cols, rows = 60, 34
+        grid = bytearray(cols * rows)
+        cx_safe = max(1, sld_cx)
+        cy_safe = max(1, sld_cy)
+
+        for el in elements:
+            if el.is_footer or el.box.cx <= 0 or el.box.cy <= 0:
+                continue
+            bx, by, bcx, bcy = el.box.x, el.box.y, el.box.cx, el.box.cy
+            if el.kind == "sp":
+                if not el.text_lines:
+                    continue
+                eff_pt = max(MIN_FONT_PT, el.min_font_pt)
+                est_h = int(est_height_fn(el, eff_pt))
+                bcy = min(bcy, max(int(0.32 * EMU_PER_IN), est_h + int(0.14 * EMU_PER_IN)))
+            c0 = max(0, min(cols, int(bx * cols / cx_safe)))
+            c1 = max(0, min(cols, int((bx + bcx) * cols / cx_safe + 0.999)))
+            r0 = max(0, min(rows, int(by * rows / cy_safe)))
+            r1 = max(0, min(rows, int((by + bcy) * rows / cy_safe + 0.999)))
+            for rr in range(r0, r1):
+                base = rr * cols
+                for cc in range(c0, c1):
+                    grid[base + cc] = 1
+        return round(sum(grid) / float(cols * rows), 4)
+
+    @staticmethod
+    def _chart_bg_rgb(croot: ET.Element, theme: ThemeColorResolver, slide_bg: tuple[int, int, int]) -> tuple[int, int, int]:
+        sp_pr = croot.find(f"{{{NS_C}}}spPr")
+        if sp_pr is not None and sp_pr.find(f"{{{NS_A}}}solidFill") is not None:
+            return theme.resolve_solid_fill(sp_pr, "FFFFFF")
+        return slide_bg
+
+    @classmethod
+    def fix_chart_xml(
+        cls,
+        raw_xml: bytes,
+        theme: ThemeColorResolver,
+        slide_bg: tuple[int, int, int],
+    ) -> tuple[bytes, bool]:
+        try:
+            croot = ET.fromstring(raw_xml)
+        except ET.ParseError:
+            return raw_xml, False
+        dirty = False
+        bg_rgb = cls._chart_bg_rgb(croot, theme, slide_bg)
+        safe_hex = "1A202C" if relative_luminance(bg_rgb) >= 0.4 else "FFFFFF"
+        for tag in ("rPr", "defRPr"):
+            for rpr in croot.findall(f".//{{{NS_A}}}{tag}"):
+                if "sz" in rpr.attrib:
+                    try:
+                        if int(rpr.attrib["sz"]) < 1300:
+                            rpr.attrib["sz"] = "1300"
+                            dirty = True
+                    except ValueError:
+                        pass
+                sf = rpr.find(f"{{{NS_A}}}solidFill")
+                if sf is not None:
+                    fg = theme.resolve_solid_fill(rpr, safe_hex)
+                    if wcag_contrast_ratio(fg, bg_rgb) < MIN_WCAG_BODY_CONTRAST:
+                        for ch in list(sf):
+                            sf.remove(ch)
+                        ET.SubElement(sf, qn("a", "srgbClr"), {"val": safe_hex})
+                        dirty = True
+        if not dirty:
+            return raw_xml, False
+        return ET.tostring(croot, encoding="utf-8", xml_declaration=True), True
+
+    @classmethod
+    def audit_chart_xml(
+        cls,
+        raw_xml: bytes,
+        theme: ThemeColorResolver,
+        slide_bg: tuple[int, int, int],
+    ) -> tuple[int, float, int]:
+        """Return (contrast_violations, min_contrast_ratio, font_floor_violations) for one chart part."""
+        try:
+            croot = ET.fromstring(raw_xml)
+        except ET.ParseError:
+            return 0, 21.0, 0
+        bg_rgb = cls._chart_bg_rgb(croot, theme, slide_bg)
+        default_ink_hex = theme.theme_colors.get(theme.clr_map.get("tx1", "dk1"), "1A202C")
+        min_cr = wcag_contrast_ratio(_hex_to_rgb(default_ink_hex), bg_rgb)
+        c_viols = 0
+        f_viols = 0
+        for tag in ("rPr", "defRPr"):
+            for rpr in croot.findall(f".//{{{NS_A}}}{tag}"):
+                if "sz" in rpr.attrib:
+                    try:
+                        if int(rpr.attrib["sz"]) < 1300:
+                            f_viols += 1
+                    except ValueError:
+                        pass
+                sf = rpr.find(f"{{{NS_A}}}solidFill")
+                if sf is not None:
+                    fg = theme.resolve_solid_fill(rpr, default_ink_hex)
+                    cr = wcag_contrast_ratio(fg, bg_rgb)
+                    if cr < min_cr:
+                        min_cr = cr
+                    if cr < MIN_WCAG_BODY_CONTRAST:
+                        c_viols += 1
+        return c_viols, min_cr, f_viols
+
+
 class OoxmlAuditEngine:
     """Independent ZIP XML auditor + deterministic autofix engine."""
 
@@ -557,6 +694,30 @@ class OoxmlAuditEngine:
                         if self._fix_table_contrast_and_font(el.xml_el, theme):
                             dirty = True
 
+                # Fix 3b: Chart XML label/title WCAG >= 4.5:1 contrast & >= 13 pt font floor
+                for rtype, cpart in srels.values():
+                    if rtype == "chart" and cpart in parts:
+                        fixed_chart, c_dirty = SlideVisualDensityAuditor.fix_chart_xml(parts[cpart], theme, slide_bg)
+                        if c_dirty:
+                            parts[cpart] = fixed_chart
+
+                # Fix 3c: Visual density occupancy guard (step down oversized body fonts if occupancy > 0.72)
+                occ_now = SlideVisualDensityAuditor.compute_area_occupancy(
+                    elems, sld_cx, sld_cy, self._estimate_element_height
+                )
+                if occ_now > MAX_SLIDE_AREA_OCCUPANCY:
+                    for el in elems:
+                        if el.kind == "sp" and not el.is_footer and el.ph_type not in {"title", "ctrTitle"}:
+                            for rpr in el.xml_el.findall(f".//{{{NS_A}}}rPr"):
+                                try:
+                                    cur_s = int(rpr.attrib.get("sz", "1600"))
+                                except ValueError:
+                                    cur_s = 1600
+                                if cur_s > 1300:
+                                    rpr.attrib["sz"] = "1300"
+                                    el.min_font_pt = MIN_FONT_PT
+                                    dirty = True
+
                 if dirty:
                     parts[spart] = ET.tostring(sroot, encoding="utf-8", xml_declaration=True)
 
@@ -750,7 +911,7 @@ class OoxmlAuditEngine:
         blueprint: dict[str, Any] | None,
     ) -> dict[str, Any]:
         findings: list[AuditFinding] = []
-        metrics = {
+        metrics: dict[str, Any] = {
             "slide_count": 0,
             "blank_slides": 0,
             "bare_txbox": 0,
@@ -761,19 +922,39 @@ class OoxmlAuditEngine:
             "text_overflows": 0,
             "font_floor_violations": 0,
             "wcag_violations": 0,
+            "table_contrast_violations": 0,
+            "chart_contrast_violations": 0,
+            "min_wcag_contrast_ratio": 21.0,
             "dup_notes": 0,
             "notes_body_copy_violations": 0,
             "native_tables": 0,
             "native_charts": 0,
             "embedded_images": 0,
+            "missing_media": 0,
             "ph_bound_shapes": 0,
             "total_text_shapes": 0,
             "untouched_drift": 0,
+            "max_bullets_on_slide": 0,
+            "max_words_on_slide": 0,
+            "max_slide_area_occupancy": 0.0,
+            "bullet_density_violations": 0,
+            "word_density_violations": 0,
+            "occupancy_violations": 0,
+            "truncation_violations": 0,
+            "generic_title_warnings": 0,
+            "visual_density_ok": True,
         }
+        bp_by_num: dict[int, dict[str, Any]] = {}
+        if isinstance(blueprint, dict):
+            for bs in blueprint.get("slides") or []:
+                if isinstance(bs, dict) and bs.get("slide_number"):
+                    bp_by_num[int(bs["slide_number"])] = bs
 
         with zipfile.ZipFile(pptx_path, "r") as zf:
+            names_set = set(zf.namelist())
             resolver = XfrmChainResolver(zf)
             theme = self._parse_theme_from_zip(zf)
+            default_ink_rgb = _hex_to_rgb(theme.theme_colors.get(theme.clr_map.get("tx1", "dk1"), "1A202C"))
             pres_rels = _read_rels_map(zf, "ppt/presentation.xml")
             pres_root = ET.fromstring(zf.read("ppt/presentation.xml"))
             sld_sz = pres_root.find(f"{{{NS_P}}}sldSz")
@@ -792,7 +973,7 @@ class OoxmlAuditEngine:
             for seq, sld_id in enumerate(sld_ids, start=1):
                 rid = sld_id.attrib.get(qn("r", "id"), "")
                 spart = pres_rels.get(rid, ("", ""))[1]
-                if not spart or spart not in zf.namelist():
+                if not spart or spart not in names_set:
                     metrics["blank_slides"] += 1
                     findings.append(AuditFinding("A01_MISSING_SLIDE_PART", "error", seq, f"Missing slide part {spart}"))
                     continue
@@ -803,14 +984,53 @@ class OoxmlAuditEngine:
                 slide_bg = self._resolve_slide_bg(sroot, theme)
                 elems = self._collect_scene_elements(sroot, lpart, resolver, theme, slide_bg)
 
+                # Verify embedded image relationships exist inside ZIP archive
+                for blip in sroot.findall(f".//{{{NS_A}}}blip"):
+                    embed_rid = blip.attrib.get(qn("r", "embed"), "")
+                    if embed_rid:
+                        tgt = srels.get(embed_rid, ("", ""))[1]
+                        if not tgt or tgt not in names_set:
+                            metrics["missing_media"] += 1
+                            findings.append(AuditFinding("A08_MISSING_MEDIA", "error", seq, f"Missing embedded media {embed_rid}"))
+
                 non_footer = [e for e in elems if not e.is_footer]
                 if not non_footer:
                     metrics["blank_slides"] += 1
                     findings.append(AuditFinding("A01_BLANK_SLIDE", "error", seq, "Slide has zero visible content elements"))
 
+                slide_title_lines: list[str] = []
+                slide_body_lines: list[str] = []
+
                 for el in elems:
                     if el.kind == "table":
                         metrics["native_tables"] += 1
+                        # Audit every table header and body cell WCAG 2.1 >= 4.5:1 contrast & >= 13 pt floor
+                        for tc in el.xml_el.findall(f".//{{{NS_A}}}tc"):
+                            tc_pr = tc.find(f"{{{NS_A}}}tcPr")
+                            cell_bg = theme.resolve_solid_fill(tc_pr, "FFFFFF")
+                            rprs = tc.findall(f".//{{{NS_A}}}rPr")
+                            if not rprs:
+                                cell_cr = wcag_contrast_ratio(default_ink_rgb, cell_bg)
+                                metrics["min_wcag_contrast_ratio"] = min(metrics["min_wcag_contrast_ratio"], cell_cr)
+                                if cell_cr < MIN_WCAG_BODY_CONTRAST:
+                                    metrics["table_contrast_violations"] += 1
+                                    metrics["wcag_violations"] += 1
+                                    findings.append(AuditFinding("A07_TABLE_WCAG_CONTRAST", "error", seq, f"Table cell WCAG contrast {cell_cr:.2f} < 4.5:1"))
+                            for rpr in rprs:
+                                if "sz" in rpr.attrib:
+                                    try:
+                                        if int(rpr.attrib["sz"]) < 1300:
+                                            metrics["font_floor_violations"] += 1
+                                            findings.append(AuditFinding("A06_TABLE_FONT_FLOOR", "error", seq, "Table cell font < 13pt"))
+                                    except ValueError:
+                                        pass
+                                fg = theme.resolve_solid_fill(rpr, theme.theme_colors.get(theme.clr_map.get("tx1", "dk1"), "1A202C"))
+                                cell_cr = wcag_contrast_ratio(fg, cell_bg)
+                                metrics["min_wcag_contrast_ratio"] = min(metrics["min_wcag_contrast_ratio"], cell_cr)
+                                if cell_cr < MIN_WCAG_BODY_CONTRAST:
+                                    metrics["table_contrast_violations"] += 1
+                                    metrics["wcag_violations"] += 1
+                                    findings.append(AuditFinding("A07_TABLE_WCAG_CONTRAST", "error", seq, f"Table cell WCAG contrast {cell_cr:.2f} < 4.5:1"))
                     elif el.kind == "chart":
                         metrics["native_charts"] += 1
                     elif el.kind == "pic":
@@ -830,6 +1050,10 @@ class OoxmlAuditEngine:
                         metrics["total_text_shapes"] += 1
                         if not el.is_bare_txbox:
                             metrics["ph_bound_shapes"] += 1
+                        if el.ph_type in {"title", "ctrTitle"}:
+                            slide_title_lines.extend(el.text_lines)
+                        else:
+                            slide_body_lines.extend(el.text_lines)
                         if el.min_font_pt < MIN_FONT_PT - 0.1:
                             metrics["font_floor_violations"] += 1
                             findings.append(AuditFinding("A06_FONT_FLOOR", "error", seq, f"Font size {el.min_font_pt:.1f}pt < 13pt"))
@@ -838,14 +1062,73 @@ class OoxmlAuditEngine:
                             if est_h > el.box.cy * 1.15:
                                 metrics["text_overflows"] += 1
                                 findings.append(AuditFinding("A06_TEXT_OVERFLOW", "warning", seq, f"Estimated text height exceeds placeholder ({est_h} > {el.box.cy})"))
-                        for rpr in el.xml_el.findall(f".//{{{NS_A}}}rPr"):
+                        rprs_sp = el.xml_el.findall(f".//{{{NS_A}}}rPr")
+                        checked_any_rpr = False
+                        for rpr in rprs_sp:
                             if rpr.find(f"{{{NS_A}}}solidFill") is not None:
+                                checked_any_rpr = True
                                 fg = theme.resolve_solid_fill(rpr, "1A202C")
                                 is_large = (int(rpr.attrib.get("sz", "1600")) >= 1800 and rpr.attrib.get("b") == "1")
-                                min_cr = 3.0 if is_large else 4.5
-                                if wcag_contrast_ratio(fg, el.bg_rgb) < min_cr:
+                                min_cr = MIN_WCAG_LARGE_CONTRAST if is_large else MIN_WCAG_BODY_CONTRAST
+                                cr = wcag_contrast_ratio(fg, el.bg_rgb)
+                                metrics["min_wcag_contrast_ratio"] = min(metrics["min_wcag_contrast_ratio"], cr)
+                                if cr < min_cr:
                                     metrics["wcag_violations"] += 1
-                                    findings.append(AuditFinding("A07_WCAG_CONTRAST", "error", seq, f"WCAG contrast < {min_cr}:1"))
+                                    findings.append(AuditFinding("A07_WCAG_CONTRAST", "error", seq, f"WCAG contrast {cr:.2f} < {min_cr}:1"))
+                        if not checked_any_rpr and el.text_lines:
+                            cr_def = wcag_contrast_ratio(default_ink_rgb, el.bg_rgb)
+                            metrics["min_wcag_contrast_ratio"] = min(metrics["min_wcag_contrast_ratio"], cr_def)
+                            if cr_def < MIN_WCAG_BODY_CONTRAST:
+                                metrics["wcag_violations"] += 1
+                                findings.append(AuditFinding("A07_WCAG_CONTRAST", "error", seq, f"Inherited text WCAG contrast {cr_def:.2f} < 4.5:1"))
+
+                # Audit linked chart XML parts for WCAG >= 4.5:1 contrast & >= 13 pt font floor
+                for rtype, cpart in srels.values():
+                    if rtype == "chart" and cpart in names_set:
+                        c_viols, c_min_cr, c_fviols = SlideVisualDensityAuditor.audit_chart_xml(
+                            zf.read(cpart), theme, slide_bg
+                        )
+                        metrics["min_wcag_contrast_ratio"] = min(metrics["min_wcag_contrast_ratio"], c_min_cr)
+                        if c_viols > 0:
+                            metrics["chart_contrast_violations"] += c_viols
+                            metrics["wcag_violations"] += c_viols
+                            findings.append(AuditFinding("A07_CHART_WCAG_CONTRAST", "error", seq, f"Chart label/title WCAG contrast {c_min_cr:.2f} < 4.5:1"))
+                        if c_fviols > 0:
+                            metrics["font_floor_violations"] += c_fviols
+                            findings.append(AuditFinding("A06_CHART_FONT_FLOOR", "error", seq, f"Chart label font < 13pt ({c_fviols} runs)"))
+
+                # Per-slide Visual Density & Assertion-Evidence Gate
+                bp_meta = bp_by_num.get(seq, {})
+                is_keep_sl = str(bp_meta.get("action") or "").lower() == "keep"
+                is_cover_sl = str(bp_meta.get("role") or "").lower() in {"title_hook", "title", "cover"}
+                bullet_cap = MAX_BULLETS_PER_SLIDE
+                b_cnt = len(slide_body_lines)
+                w_cnt = weighted_word_count(" ".join([*slide_title_lines, *slide_body_lines]))
+                occ_ratio = SlideVisualDensityAuditor.compute_area_occupancy(
+                    elems, sld_cx, sld_cy, self._estimate_element_height
+                )
+                metrics["max_bullets_on_slide"] = max(metrics["max_bullets_on_slide"], b_cnt)
+                metrics["max_words_on_slide"] = max(metrics["max_words_on_slide"], w_cnt)
+                metrics["max_slide_area_occupancy"] = max(metrics["max_slide_area_occupancy"], occ_ratio)
+
+                if not is_keep_sl:
+                    if b_cnt > bullet_cap:
+                        metrics["bullet_density_violations"] += 1
+                        findings.append(AuditFinding("A10_BULLET_DENSITY", "warning", seq, f"Bullet count {b_cnt} > {bullet_cap}"))
+                    if w_cnt > MAX_WORDS_PER_SLIDE:
+                        metrics["word_density_violations"] += 1
+                        findings.append(AuditFinding("A10_WORD_DENSITY", "warning", seq, f"Weighted slide words {w_cnt} > {MAX_WORDS_PER_SLIDE}"))
+                    if occ_ratio > MAX_SLIDE_AREA_OCCUPANCY:
+                        metrics["occupancy_violations"] += 1
+                        findings.append(AuditFinding("A10_AREA_OCCUPANCY", "warning", seq, f"Slide area occupancy {occ_ratio:.2f} > {MAX_SLIDE_AREA_OCCUPANCY:.2f}"))
+                    for line_chk in [*slide_title_lines, *slide_body_lines]:
+                        if has_mid_word_truncation(line_chk):
+                            metrics["truncation_violations"] += 1
+                            findings.append(AuditFinding("A12_TEXT_TRUNCATION", "warning", seq, f"Abrupt mid-word/ellipsis truncation detected: {line_chk[-24:]}"))
+                    title_joined = " ".join(slide_title_lines).strip()
+                    if not is_cover_sl and title_joined and SlideVisualDensityAuditor.is_generic_stub_title(title_joined):
+                        metrics["generic_title_warnings"] += 1
+                        findings.append(AuditFinding("A11_GENERIC_TITLE", "warning", seq, f"Generic stub title lacks Assertion-Evidence claim: '{title_joined}'"))
 
                 # Pairwise 2D AABB overlap check among foreground content boxes
                 fg = [e for e in non_footer if e.box.cx > 0 and e.box.cy > 0 and e.box.area < int(sld_cx * sld_cy * 0.85)]
@@ -901,6 +1184,15 @@ class OoxmlAuditEngine:
                             metrics["untouched_drift"] += 1
                             findings.append(AuditFinding("A09_UNTOUCHED_DRIFT", "error", d_num, f"Keep slide {s_num} drifted"))
 
+        metrics["min_wcag_contrast_ratio"] = round(float(metrics["min_wcag_contrast_ratio"]), 2)
+        metrics["max_slide_area_occupancy"] = round(float(metrics["max_slide_area_occupancy"]), 4)
+        metrics["visual_density_ok"] = (
+            metrics["bullet_density_violations"] == 0
+            and metrics["word_density_violations"] == 0
+            and metrics["occupancy_violations"] == 0
+            and metrics["truncation_violations"] == 0
+        )
+
         hard_fail = (
             metrics["slide_count"] == 0
             or metrics["blank_slides"] > 0
@@ -910,6 +1202,9 @@ class OoxmlAuditEngine:
             or metrics["canvas_oob"] > 0
             or metrics["aabb_overlaps"] > 0
             or metrics["wcag_violations"] > 0
+            or metrics["table_contrast_violations"] > 0
+            or metrics["chart_contrast_violations"] > 0
+            or metrics["missing_media"] > 0
             or metrics["untouched_drift"] > 0
         )
         return {

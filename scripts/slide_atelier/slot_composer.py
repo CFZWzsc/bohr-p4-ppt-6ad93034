@@ -3,7 +3,7 @@
 """True <p:ph> OOXML deck composer, surgical iterative editor, and pure-stdlib PresentationML fallback."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 import io
 import math
@@ -20,6 +20,8 @@ from . import (
     ChartPayload,
     EMU_PER_IN,
     EMU_PER_PT,
+    MAX_BULLETS_PER_SLIDE,
+    MAX_WORDS_PER_SLIDE,
     MIN_FONT_PT,
     NS_A,
     NS_CT,
@@ -35,6 +37,7 @@ from . import (
     read_json_safe,
     resolve_output_filenames,
     sha256_file,
+    weighted_word_count,
     write_json_utf8,
 )
 from .context_ingestor import PptxSnapshotReader
@@ -211,6 +214,10 @@ class NormalizedBlueprint:
     deleted_slides: list[int]
     uncertainties: list[str]
     source_plan_path: str
+    edits: list[dict[str, Any]] = field(default_factory=list)
+    claims: list[dict[str, Any]] = field(default_factory=list)
+    keep_starting_master: bool = True
+    planned_slide_count: int = 0
 
 
 class ChartUnitGuard:
@@ -357,12 +364,19 @@ class BlueprintNormalizer:
         snapshot: dict[str, Any],
         plan_path: Path | None = None,
     ) -> NormalizedBlueprint:
-        target_plan = plan_path or (work_dir / "slide_plan.json")
+        if plan_path is not None:
+            target_plan = plan_path
+        elif (work_dir / "slide_plan.json").is_file():
+            target_plan = work_dir / "slide_plan.json"
+        elif (work_dir / "edit_plan.json").is_file():
+            target_plan = work_dir / "edit_plan.json"
+        else:
+            target_plan = work_dir / "slide_plan.json"
         raw_plan, _ = read_json_safe(target_plan)
         ledger_p = work_dir / "evidence_ledger.txt"
         ledger_txt = ledger_p.read_text(encoding="utf-8", errors="replace") if ledger_p.is_file() else ""
         if isinstance(raw_plan, dict) and isinstance(raw_plan.get("slides"), list) and raw_plan["slides"]:
-            bp = self._from_raw_plan(raw_plan, input_dir, snapshot, str(target_plan.name), ledger_txt)
+            bp = self._from_raw_plan(raw_plan, input_dir, work_dir, snapshot, str(target_plan.name), ledger_txt)
         else:
             bp = self._synthesize_from_intake(input_dir, work_dir, snapshot)
         return self._enforce_invariants(bp, snapshot)
@@ -420,6 +434,7 @@ class BlueprintNormalizer:
         cspec = raw_slide.get("chart_spec")
         if not isinstance(cspec, dict):
             return None
+        ctype_str = str(cspec.get("chart_type") or cspec.get("type") or "bar")
         cats = [str(c) for c in (cspec.get("categories") or [])]
         series = [s for s in (cspec.get("series") or []) if isinstance(s, dict) and s.get("values")]
         if cats and series:
@@ -428,8 +443,8 @@ class BlueprintNormalizer:
                 series, source_ref=src_ref, explicit_unit=str(cspec.get("unit") or "")
             )
             return ChartPayload(
-                chart_type=str(cspec.get("chart_type") or "bar"),
-                title=str(cspec.get("title") or raw_slide.get("title") or "Data Comparison"),
+                chart_type=ctype_str,
+                title=str(cspec.get("title") or raw_slide.get("title") or raw_slide.get("headline") or "Data Comparison"),
                 categories=cats,
                 series=kept_series,
                 unit=unit_str,
@@ -442,7 +457,7 @@ class BlueprintNormalizer:
         if tbl is None and table_index:
             tbl = next(iter(table_index.values()))
         if tbl and len(tbl.get("headers", [])) >= 2 and tbl.get("rows"):
-            return self._chart_from_table(tbl, str(cspec.get("chart_type") or "bar"), str(cspec.get("title") or ""))
+            return self._chart_from_table(tbl, ctype_str, str(cspec.get("title") or ""))
         return None
 
     def _chart_from_table(self, tbl: dict[str, Any], chart_type: str, title: str) -> ChartPayload | None:
@@ -482,17 +497,21 @@ class BlueprintNormalizer:
         self,
         raw: dict[str, Any],
         input_dir: Path,
+        work_dir: Path,
         snapshot: dict[str, Any],
         plan_name: str,
         ledger_text: str = "",
     ) -> NormalizedBlueprint:
         intent = snapshot.get("intent") or {}
-        mode = str(raw.get("mode") or intent.get("mode") or "fresh_generation")
+        raw_mode = str(raw.get("mode") or intent.get("mode") or "fresh_generation").strip().lower()
+        mode = "iterative_edit" if raw_mode in {"localized_edit", "iterative_edit", "inplace_edit"} else "fresh_generation"
         language = str(raw.get("language") or intent.get("language") or "zh-CN")
         audience = str(raw.get("audience") or intent.get("audience") or "评审专家组")
         summary = str(raw.get("summary") or snapshot.get("case", {}).get("task_instruction") or "")
+        keep_starting_master = bool(raw.get("keep_starting_master", True))
         all_tables = snapshot.get("tables") or []
         table_index = self._index_tables(snapshot)
+        uncertainties = [str(u) for u in (raw.get("uncertainties") or []) if str(u).strip()]
 
         specs: list[SlideSpec] = []
         for idx, item in enumerate(raw.get("slides") or [], start=1):
@@ -503,6 +522,7 @@ class BlueprintNormalizer:
                 continue
             bullets_raw = item.get("bullets") or item.get("points") or []
             bullets = [str(b).strip() for b in bullets_raw if str(b).strip()]
+            requested_vm = str(item.get("visual_mode") or item.get("figure_mode") or "text_only").strip()
             chart_pl = self._resolve_chart_payload(item, table_index)
             explicit_tbl = isinstance(item.get("table_spec"), dict) or bool(item.get("show_table"))
             table_pl = (
@@ -511,18 +531,25 @@ class BlueprintNormalizer:
                 else None
             )
             img_rel = str(item.get("image_path") or "").strip()
-            if img_rel and not (input_dir / img_rel).is_file():
-                # Keep original path only if resolvable under input_dir
-                alt = next((p for p in input_dir.rglob(Path(img_rel).name) if p.is_file()), None)
-                img_rel = alt.relative_to(input_dir).as_posix() if alt else ""
+            if img_rel:
+                if (input_dir / img_rel).is_file():
+                    pass
+                elif (work_dir / img_rel).is_file():
+                    pass
+                elif (work_dir / "extracted_figs" / Path(img_rel).name).is_file():
+                    img_rel = f"extracted_figs/{Path(img_rel).name}"
+                else:
+                    alt = next((p for p in input_dir.rglob(Path(img_rel).name) if p.is_file()), None)
+                    img_rel = alt.relative_to(input_dir).as_posix() if alt else ""
 
-            vmode = str(item.get("visual_mode") or "text_only")
             if table_pl or chart_pl:
                 vmode = "redraw_from_data"
             elif img_rel:
                 vmode = "cite_original"
             else:
                 vmode = "text_only"
+                if requested_vm == "redraw_from_data":
+                    uncertainties.append(f"visual_policy_warning:slide_{idx}_redraw_from_data_missing_tabular_source")
 
             exhibit_kind = str(item.get("exhibit_kind") or ("data_table" if table_pl else ("experimental_result" if chart_pl else "narrative_synthesis")))
             if vmode == "text_only" and exhibit_kind in {"schematic_diagram", "data_table"}:
@@ -539,23 +566,31 @@ class BlueprintNormalizer:
                     exhibit_ref = ""
 
             prov_raw = item.get("provenance") or item.get("evidence") or []
-            prov = [
-                {
-                    "source_id": str(p.get("source_id") or "S1"),
-                    "locator": str(p.get("locator") or "S1:L001"),
+            prov: list[dict[str, str]] = []
+            for p in prov_raw:
+                if not isinstance(p, dict):
+                    continue
+                loc_val = str(p.get("locator") or p.get("paragraph_id") or p.get("chunk_id") or "S1:L001")
+                src_id_val = str(p.get("source_id") or (loc_val.split(":")[0] if ":" in loc_val else "S1"))
+                rec: dict[str, str] = {
+                    "source_id": src_id_val,
+                    "locator": loc_val,
                     "quote": str(p.get("quote") or ""),
                 }
-                for p in prov_raw
-                if isinstance(p, dict)
-            ]
+                if p.get("page") is not None:
+                    rec["page"] = str(p["page"])
+                prov.append(rec)
+
             src_num = item.get("source_slide_number")
+            if src_num is None:
+                src_num = item.get("source_slide_no")
             specs.append(
                 SlideSpec(
                     slide_number=idx,
                     role=str(item.get("role") or CANONICAL_ROLES[min(idx - 1, len(CANONICAL_ROLES) - 1)]),
                     action=action,
                     source_slide_number=int(src_num) if src_num is not None else None,
-                    title=str(item.get("title") or item.get("action_title") or f"Slide {idx}").strip(),
+                    title=str(item.get("title") or item.get("action_title") or item.get("headline") or f"Slide {idx}").strip(),
                     subtitle=str(item.get("subtitle") or "").strip(),
                     bullets=bullets,
                     visual_mode=vmode,
@@ -567,17 +602,24 @@ class BlueprintNormalizer:
                     speaker_notes=str(item.get("speaker_notes") or item.get("notes") or "").strip(),
                     provenance=prov,
                     edit_rationale=str(item.get("edit_rationale") or item.get("rationale") or ""),
+                    kind=str(item.get("kind") or "").strip(),
+                    requested_visual_mode=requested_vm,
                 )
             )
 
         deleted = [int(x) for x in (raw.get("deleted_slides") or []) if str(x).isdigit()]
         for item in raw.get("slides") or []:
             if isinstance(item, dict) and str(item.get("action", "")).lower() == "delete":
-                sn = item.get("source_slide_number") or item.get("slide_number")
+                sn = item.get("source_slide_number")
+                if sn is None:
+                    sn = item.get("source_slide_no")
+                if sn is None:
+                    sn = item.get("slide_number")
                 if sn is not None and int(sn) not in deleted:
                     deleted.append(int(sn))
 
-        uncertainties = [str(u) for u in (raw.get("uncertainties") or []) if str(u).strip()]
+        edits = [e for e in (raw.get("edits") or []) if isinstance(e, dict)]
+        claims = [c for c in (raw.get("claims") or []) if isinstance(c, dict)]
         return NormalizedBlueprint(
             mode=mode,
             language=language,
@@ -587,18 +629,30 @@ class BlueprintNormalizer:
             deleted_slides=deleted,
             uncertainties=uncertainties,
             source_plan_path=plan_name,
+            edits=edits,
+            claims=claims,
+            keep_starting_master=keep_starting_master,
         )
 
     def _parse_ledger_lines(self, ledger_path: Path) -> list[tuple[str, str, str]]:
-        """Parse [ID:LOC] verbatim text lines from evidence_ledger.txt."""
+        """Parse [ID:LOC] verbatim text lines from evidence_ledger.txt (bounded for pathological inputs)."""
         if not ledger_path.is_file():
             return []
         entries: list[tuple[str, str, str]] = []
         pat = re.compile(r"^\[([A-Z0-9]+):([A-Z0-9]+)\]\s*(.+)$")
-        for line in ledger_path.read_text(encoding="utf-8", errors="replace").splitlines():
-            m = pat.match(line.strip())
-            if m:
-                entries.append((m.group(1), f"{m.group(1)}:{m.group(2)}", m.group(3).strip()))
+        with ledger_path.open("r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                m = pat.match(line.strip())
+                if not m:
+                    continue
+                body_txt = m.group(3).strip()
+                if len(body_txt) > 400:
+                    cut = body_txt[:400]
+                    sp = cut.rfind(" ")
+                    body_txt = (cut[:sp] if sp >= 220 else cut).strip()
+                entries.append((m.group(1), f"{m.group(1)}:{m.group(2)}", body_txt))
+                if len(entries) >= 260:
+                    break
         return entries
 
     def _synthesize_from_intake(
@@ -853,8 +907,128 @@ class BlueprintNormalizer:
             source_plan_path="auto_synthesized_edit",
         )
 
+    @staticmethod
+    def _balanced_partition(items: list[str], k: int) -> list[list[str]]:
+        """Split items into k symmetric chunks differing in size by at most 1 (no 1-item orphans for n>=2k)."""
+        k = max(1, min(k, len(items)))
+        q, r = divmod(len(items), k)
+        parts: list[list[str]] = []
+        pos = 0
+        for i in range(k):
+            sz = q + (1 if i < r else 0)
+            parts.append(items[pos : pos + sz])
+            pos += sz
+        return parts
+
+    @classmethod
+    def _split_bullets_symmetrically(
+        cls,
+        bullets: list[str],
+        body_w: int,
+        body_h: int,
+        word_cap: int,
+        bullet_cap: int = MAX_BULLETS_PER_SLIDE,
+    ) -> tuple[float, list[list[str]]]:
+        """Enforce <=5 bullets/slide & word/height caps with symmetric balancing (NEVER 1-bullet orphan tails)."""
+        if not bullets:
+            return 16.0, [[]]
+        n = len(bullets)
+
+        def _best_font(ch: list[str]) -> float | None:
+            for pt in BODY_FONT_LADDER:
+                if TextFitCalculator.estimate_bullets_height(ch, body_w, pt) <= body_h * 0.92:
+                    return pt
+            return None
+
+        # Single-slide fast path when all density & height gates already pass
+        if n <= bullet_cap and weighted_word_count(" ".join(bullets)) <= word_cap:
+            pt_one = _best_font(bullets)
+            if pt_one is not None:
+                return pt_one, [bullets]
+        if n <= 1:
+            return MIN_FONT_PT, [bullets]
+
+        # Symmetric partitioning: k starts at minimum chunks needed for bullet_cap, capped at n//2 (so every chunk >= 2)
+        min_k = max(2, math.ceil(n / max(1, bullet_cap)))
+        max_balanced_k = max(min_k, n // 2) if n >= 4 else min_k
+
+        for k in range(min_k, max_balanced_k + 1):
+            parts = cls._balanced_partition(bullets, k)
+            if all(
+                len(p) <= bullet_cap
+                and weighted_word_count(" ".join(p)) <= word_cap
+                and TextFitCalculator.estimate_bullets_height(p, body_w, MIN_FONT_PT) <= body_h * 0.92
+                for p in parts
+            ):
+                fonts = [_best_font(p) or MIN_FONT_PT for p in parts]
+                return min(fonts), parts
+
+        # Fallback: preserve >=2 bullets per chunk at max_balanced_k whenever height fits at 13 pt
+        balanced_fallback = cls._balanced_partition(bullets, max_balanced_k)
+        if all(
+            len(p) <= bullet_cap and TextFitCalculator.estimate_bullets_height(p, body_w, MIN_FONT_PT) <= body_h * 0.95
+            for p in balanced_fallback
+        ):
+            return MIN_FONT_PT, balanced_fallback
+
+        # Extreme long-bullet fallback (still rebalance final 1-item tail when possible)
+        _, raw_chunks = TextFitCalculator.fit_or_split_bullets(bullets, body_w, body_h)
+        if len(raw_chunks) >= 2 and len(raw_chunks[-1]) == 1 and len(raw_chunks[-2]) >= 3:
+            moved = raw_chunks[-2].pop()
+            raw_chunks[-1].insert(0, moved)
+        return MIN_FONT_PT, raw_chunks
+
+    @staticmethod
+    def _derive_continuation_notes(
+        parent_notes: str,
+        parent_title: str,
+        chunks: list[list[str]],
+        is_zh: bool,
+    ) -> list[str]:
+        """Distribute parent speaker notes across split continuation slides without generic boilerplate."""
+        n_parts = len(chunks)
+        if n_parts <= 1:
+            return [parent_notes]
+        clean_parent = re.sub(r"\s+", " ", (parent_notes or "").strip())
+        if not clean_parent:
+            return ["" for _ in range(n_parts)]
+        sents = [s.strip() for s in re.split(r"(?<=[.!?。！？])\s+", clean_parent) if s.strip()]
+        if len(sents) >= n_parts:
+            q, r = divmod(len(sents), n_parts)
+            out_notes: list[str] = []
+            pos = 0
+            for i in range(n_parts):
+                sz = q + (1 if i < r else 0)
+                seg = " ".join(sents[pos : pos + sz])
+                pos += sz
+                if i > 0:
+                    prefix = (
+                        f"承接上一页“{NotesSynthesizer._clean_phrase(parent_title, 48)}”的讨论，"
+                        if is_zh
+                        else f"Continuing from the previous part of {NotesSynthesizer._clean_phrase(parent_title, 60)}, "
+                    )
+                    seg = prefix + seg
+                out_notes.append(seg)
+            return out_notes
+
+        # Single-sentence parent notes: keep parent on Part 1 and craft grounded continuations from parent context + chunk metrics
+        derived: list[str] = [clean_parent]
+        for idx in range(1, n_parts):
+            nums = extract_numeric_tokens(" ".join(chunks[idx]))
+            num_hint = (", ".join(nums[:3])) if nums else ""
+            if is_zh:
+                detail = f"重点衔接并核对本续页涉及的 {num_hint} 等实测依据。" if num_hint else "重点补充本续页余下核心论据与边界说明。"
+                derived.append(f"承接上一页关于“{NotesSynthesizer._clean_phrase(parent_title, 54)}”的阐述（第 {idx + 1}/{n_parts} 部分），{detail}")
+            else:
+                detail = f"highlighting the verified metrics ({num_hint}) carried over to this slide." if num_hint else "completing the remaining supporting evidence and boundary scope."
+                derived.append(
+                    f"Continuing our discussion of {NotesSynthesizer._clean_phrase(parent_title, 64)} (Part {idx + 1}/{n_parts}), {detail}"
+                )
+        return derived
+
     def _enforce_invariants(self, bp: NormalizedBlueprint, snapshot: dict[str, Any]) -> NormalizedBlueprint:
-        """Guarantee zero-truncation overflow splitting, unique roles, and unique non-repeating notes."""
+        """Guarantee symmetric <=5-bullet splitting (no 1-bullet orphans), unique roles, and grounded notes."""
+        bp.planned_slide_count = len(bp.slides)
         is_zh = bp.language.lower().startswith("zh")
         expanded: list[SlideSpec] = []
         used_roles: set[str] = set()
@@ -875,7 +1049,13 @@ class BlueprintNormalizer:
             body_w = int(WIDE_CX * (0.41 if has_visual else 0.86))
             body_h = int(WIDE_CY * 0.64)
             spec.title_font_pt = TextFitCalculator.choose_title_font(spec.title, title_w, title_h)
-            font_pt, chunks = TextFitCalculator.fit_or_split_bullets(spec.bullets, body_w, body_h)
+
+            # Enforce uniform <=5 bullet ceiling on ALL slides (including conclusion & recap) with symmetric balancing
+            word_cap = max(70, MAX_WORDS_PER_SLIDE - weighted_word_count(spec.title) - 10)
+            font_pt, chunks = self._split_bullets_symmetrically(
+                spec.bullets, body_w, body_h, word_cap=word_cap, bullet_cap=MAX_BULLETS_PER_SLIDE
+            )
+            cont_notes = self._derive_continuation_notes(spec.speaker_notes, spec.title, chunks, is_zh)
 
             for part_idx, chunk in enumerate(chunks):
                 base_role = spec.role if part_idx == 0 else f"{spec.role}_cont{part_idx + 1}"
@@ -900,11 +1080,13 @@ class BlueprintNormalizer:
                         table_payload=spec.table_payload if part_idx == 0 else None,
                         chart_payload=spec.chart_payload if part_idx == 0 else None,
                         image_path=spec.image_path if part_idx == 0 else "",
-                        speaker_notes=spec.speaker_notes if part_idx == 0 else "",
+                        speaker_notes=cont_notes[part_idx],
                         provenance=list(spec.provenance),
-                        edit_rationale=spec.edit_rationale if part_idx == 0 else "Auto-split continuation slide to preserve >=13pt typography without truncation.",
+                        edit_rationale=spec.edit_rationale if part_idx == 0 else "Symmetric continuation split to preserve >=13pt typography and <=5 bullet visual density without truncation.",
                         target_font_pt=font_pt,
                         title_font_pt=spec.title_font_pt,
+                        kind=spec.kind,
+                        requested_visual_mode=spec.requested_visual_mode if part_idx == 0 else "text_only",
                     )
                 )
 
@@ -977,6 +1159,7 @@ class PptxNativeComposer:
         out_pptx: Path,
         template_path: Path | None,
         starting_deck_path: Path | None,
+        work_dir: Path | None = None,
     ) -> dict[str, Any]:
         try:
             from pptx import Presentation  # type: ignore
@@ -987,7 +1170,12 @@ class PptxNativeComposer:
         except ImportError as exc:
             raise ImportError("python-pptx not installed") from exc
 
-        is_edit = bp.mode == "iterative_edit" and starting_deck_path is not None and starting_deck_path.is_file()
+        is_edit = (
+            bp.mode == "iterative_edit"
+            and starting_deck_path is not None
+            and starting_deck_path.is_file()
+            and (bp.keep_starting_master or template_path is None)
+        )
         if is_edit:
             prs = Presentation(str(starting_deck_path))
         elif template_path is not None and template_path.is_file():
@@ -1009,12 +1197,12 @@ class PptxNativeComposer:
         sld_cy = int(prs.slide_height)
 
         if is_edit:
-            self._apply_surgical_edits(prs, bp, input_dir, sld_cx, sld_cy, RGBColor, Pt, Emu, CategoryChartData, XL_CHART_TYPE)
+            self._apply_surgical_edits(prs, bp, input_dir, work_dir, sld_cx, sld_cy, RGBColor, Pt, Emu, CategoryChartData, XL_CHART_TYPE)
         else:
             for spec in bp.slides:
                 layout = self._pick_layout(prs, spec)
                 slide = prs.slides.add_slide(layout)
-                self._populate_slide(slide, spec, input_dir, sld_cx, sld_cy, RGBColor, Pt, Emu, CategoryChartData, XL_CHART_TYPE, is_in_place=False)
+                self._populate_slide(slide, spec, input_dir, work_dir, sld_cx, sld_cy, RGBColor, Pt, Emu, CategoryChartData, XL_CHART_TYPE, is_in_place=False)
 
         out_pptx.parent.mkdir(parents=True, exist_ok=True)
         prs.save(str(out_pptx))
@@ -1063,7 +1251,12 @@ class PptxNativeComposer:
         layouts = list(prs.slide_layouts)
         if not layouts:
             raise RuntimeError("Presentation has no slide_layouts")
-        wants_cover = spec.role == "title_hook" and not (spec.table_payload or spec.chart_payload or spec.image_path)
+        cover_chars = len(spec.subtitle) + sum(len(b) for b in spec.bullets)
+        wants_cover = (
+            spec.role in {"title_hook", "title", "cover"}
+            and not (spec.table_payload or spec.chart_payload or spec.image_path)
+            and cover_chars <= 220
+        )
         wants_two = bool((spec.table_payload or spec.chart_payload or spec.image_path) and spec.bullets)
 
         scored: list[tuple[int, int, Any]] = []
@@ -1129,6 +1322,7 @@ class PptxNativeComposer:
         slide: Any,
         spec: SlideSpec,
         input_dir: Path,
+        work_dir: Path | None,
         sld_cx: int,
         sld_cy: int,
         RGBColor: Any,
@@ -1232,14 +1426,18 @@ class PptxNativeComposer:
                 bot_h = max(int(1.4 * EMU_PER_IN), visual_box.cy - vgap - top_h)
                 chart_box = CanvasBox(visual_box.x, visual_box.y, visual_box.cx, top_h)
                 table_box = CanvasBox(visual_box.x, visual_box.y + top_h + vgap, visual_box.cx, bot_h)
-                self._add_native_chart(slide, spec.chart_payload, chart_box, Pt, Emu, CategoryChartData, XL_CHART_TYPE)
+                self._add_native_chart(slide, spec.chart_payload, chart_box, RGBColor, Pt, Emu, CategoryChartData, XL_CHART_TYPE)
                 self._add_native_table(slide, spec.table_payload, table_box, RGBColor, Pt, Emu)
             elif spec.chart_payload is not None:
-                self._add_native_chart(slide, spec.chart_payload, visual_box, Pt, Emu, CategoryChartData, XL_CHART_TYPE)
+                self._add_native_chart(slide, spec.chart_payload, visual_box, RGBColor, Pt, Emu, CategoryChartData, XL_CHART_TYPE)
             elif spec.table_payload is not None:
                 self._add_native_table(slide, spec.table_payload, visual_box, RGBColor, Pt, Emu)
             elif spec.image_path:
                 img_file = input_dir / spec.image_path
+                if not img_file.is_file() and work_dir is not None:
+                    alt_w = work_dir / spec.image_path
+                    if alt_w.is_file():
+                        img_file = alt_w
                 if img_file.is_file():
                     self._add_locked_picture(slide, img_file, visual_box, Emu)
 
@@ -1349,6 +1547,7 @@ class PptxNativeComposer:
         slide: Any,
         payload: ChartPayload,
         box: CanvasBox,
+        RGBColor: Any,
         Pt: Any,
         Emu: Any,
         CategoryChartData: Any,
@@ -1361,16 +1560,34 @@ class PptxNativeComposer:
         ctype = XL_CHART_TYPE.LINE_MARKERS if "line" in payload.chart_type.lower() else XL_CHART_TYPE.COLUMN_CLUSTERED
         chart_shape = slide.shapes.add_chart(ctype, Emu(box.x), Emu(box.y), Emu(box.cx), Emu(box.cy), cdata)
         chart = chart_shape.chart
+        dark_ink = RGBColor(0x1A, 0x20, 0x2C)
         chart.has_legend = len(payload.series) > 1
+        if chart.has_legend:
+            try:
+                chart.legend.font.size = Pt(MIN_FONT_PT)
+                chart.legend.font.color.rgb = dark_ink
+            except Exception:  # noqa: BLE001
+                pass
         if payload.title:
             chart.has_title = True
             chart.chart_title.text_frame.text = payload.title
             for p in chart.chart_title.text_frame.paragraphs:
                 p.font.size = Pt(14)
+                p.font.bold = True
+                p.font.color.rgb = dark_ink
+        for ax_attr in ("category_axis", "value_axis"):
+            try:
+                ax = getattr(chart, ax_attr, None)
+                if ax is not None:
+                    ax.tick_labels.font.size = Pt(MIN_FONT_PT)
+                    ax.tick_labels.font.color.rgb = dark_ink
+            except Exception:  # noqa: BLE001
+                pass
         for plot in chart.plots:
             plot.has_data_labels = True
             try:
                 plot.data_labels.font.size = Pt(MIN_FONT_PT)
+                plot.data_labels.font.color.rgb = dark_ink
             except Exception:  # noqa: BLE001
                 pass
 
@@ -1399,6 +1616,7 @@ class PptxNativeComposer:
         prs: Any,
         bp: NormalizedBlueprint,
         input_dir: Path,
+        work_dir: Path | None,
         sld_cx: int,
         sld_cy: int,
         RGBColor: Any,
@@ -1428,7 +1646,7 @@ class PptxNativeComposer:
                     if src in slide_by_orig_num:
                         target_slide = slide_by_orig_num[src]
                         self._populate_slide(
-                            target_slide, spec, input_dir, sld_cx, sld_cy,
+                            target_slide, spec, input_dir, work_dir, sld_cx, sld_cy,
                             RGBColor, Pt, Emu, CategoryChartData, XL_CHART_TYPE, is_in_place=True
                         )
                         final_order_ids.append(id_by_orig_num[src])
@@ -1437,7 +1655,7 @@ class PptxNativeComposer:
                         lay = self._pick_layout(prs, spec)
                         new_sl = prs.slides.add_slide(lay)
                         self._populate_slide(
-                            new_sl, spec, input_dir, sld_cx, sld_cy,
+                            new_sl, spec, input_dir, work_dir, sld_cx, sld_cy,
                             RGBColor, Pt, Emu, CategoryChartData, XL_CHART_TYPE, is_in_place=False
                         )
                         final_order_ids.append(list(sld_id_lst)[-1])
@@ -1445,7 +1663,7 @@ class PptxNativeComposer:
                     lay = self._pick_layout(prs, spec)
                     new_sl = prs.slides.add_slide(lay)
                     self._populate_slide(
-                        new_sl, spec, input_dir, sld_cx, sld_cy,
+                        new_sl, spec, input_dir, work_dir, sld_cx, sld_cy,
                         RGBColor, Pt, Emu, CategoryChartData, XL_CHART_TYPE, is_in_place=False
                     )
                     final_order_ids.append(list(sld_id_lst)[-1])
@@ -1901,8 +2119,12 @@ class CompositionOrchestrator:
             "language": bp.language,
             "audience": bp.audience,
             "summary": bp.summary,
+            "planned_slide_count": bp.planned_slide_count or len(bp.slides),
             "deleted_slides": bp.deleted_slides,
             "uncertainties": bp.uncertainties,
+            "edits": bp.edits,
+            "claims": bp.claims,
+            "keep_starting_master": bp.keep_starting_master,
             "slides": [s.to_dict() for s in bp.slides],
         })
 
@@ -1913,7 +2135,9 @@ class CompositionOrchestrator:
         compose_meta: dict[str, Any]
         if not use_stdlib_only:
             try:
-                compose_meta = PptxNativeComposer().compose(bp, input_dir, out_pptx, template_path, starting_path)
+                compose_meta = PptxNativeComposer().compose(
+                    bp, input_dir, out_pptx, template_path, starting_path, work_dir=work_dir
+                )
             except ImportError:
                 compose_meta = OoxmlZipComposer().compose(bp, out_pptx, starting_deck_path=starting_path)
         else:
@@ -1960,14 +2184,21 @@ class CompositionOrchestrator:
                 {
                     "slide_number": sp.slide_number,
                     "role": sp.role,
+                    "kind": sp.kind,
                     "title": sp.title,
                     "visual_mode": sp.visual_mode,
+                    "requested_visual_mode": sp.requested_visual_mode or sp.visual_mode,
                     "exhibit_kind": sp.exhibit_kind,
                     "exhibit_ref": sp.exhibit_ref,
+                    "chart_placed": sp.chart_payload is not None,
+                    "table_placed": sp.table_payload is not None,
                     "provenance": sp.provenance,
                 }
             )
-        write_json_utf8(path, {"schema": "slide_atelier_evidence_v1", "slides": pages})
+        payload: dict[str, Any] = {"schema": "slide_atelier_evidence_v2", "slides": pages}
+        if bp.claims:
+            payload["claims"] = bp.claims
+        write_json_utf8(path, payload)
 
     def _build_deck_diff(
         self,
@@ -2055,8 +2286,8 @@ class CompositionOrchestrator:
             ]
         )
 
-        return {
-            "schema": "slide_atelier_diff_v1",
+        diff_out: dict[str, Any] = {
+            "schema": "slide_atelier_diff_v2",
             "mode": bp.mode,
             "v0_source": v0_name,
             "v0_sha256": v0_sha,
@@ -2068,3 +2299,6 @@ class CompositionOrchestrator:
             "rollback_steps": rollback_steps,
             "change_log": change_log,
         }
+        if bp.edits:
+            diff_out["edits"] = bp.edits
+        return diff_out

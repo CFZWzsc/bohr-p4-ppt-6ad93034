@@ -1,8 +1,8 @@
-# OOXML 几何回读、二维碰撞求解、对比度与契约压缩规范
+# OOXML 几何回读、视觉密度、全链路对比度与契约压缩规范
 
-## 1. `<a:xfrm>` 三层继承链回读
+## 1. `<a:xfrm>` 三层继承链与媒体完整性回读
 
-运行 `scripts/deck_edit_cli.py verify --autofix` 时，`ooxml_inspector.py` 独立重新打开落盘后的 `deck.pptx` ZIP 包，按 `slideN.xml -> slideLayoutM.xml -> slideMasterK.xml` 顺序解析每一个 `<p:sp>`、`<p:graphicFrame>` 与 `<p:pic>` 的真实 EMU 坐标盒 `(x, y, cx, cy)`，避免因占位符省略局部 `<a:xfrm>` 而漏检越界或重叠。
+运行 `scripts/deck_edit_cli.py finalize --autofix`（或 `verify --autofix`）时，`ooxml_inspector.py` 独立重新打开落盘后的 `deck.pptx` ZIP 归档，按 `slideN.xml -> slideLayoutM.xml -> slideMasterK.xml` 顺序解析每一个 `<p:sp>`、`<p:graphicFrame>` 与 `<p:pic>` 的真实 EMU 坐标盒 `(x, y, cx, cy)`，并核查全部 `<a:blip r:embed>` 媒体引用与关联 `ppt/charts/chartN.xml` 图表部件。
 
 ## 2. 确定性检测与自动修复矩阵
 
@@ -11,16 +11,17 @@
 | 空白页 (`blank_slides`) | `== 0` | 校验每页均含正文、表格、图表或嵌入图像 |
 | 裸正文文本框 (`bare_txbox`) | `== 0` | 清除 `txBox="1"` 并补齐 `<p:ph type="body"/>` 占位符绑定 |
 | 宽屏属性冲突 (`screen4x3_conflict`) | `== 0` | 16:9 画布若残留 `type="screen4x3"` 则从 `presentation.xml` 剥离 |
-| 画布与页脚越界 (`canvas_oob` / `footer_oob`) | `== 0` | 将越界元素与页脚安全钳制到 `[margin, sld_cx-margin] x [margin, sld_cy-margin]` |
+| 画布与页脚越界 (`canvas_oob` / `footer_oob`) | `== 0` | 将越界元素与页脚安全钳制到安全边距内 |
 | 二维 AABB 重叠 (`aabb_overlaps`) | `== 0` | 迭代沿最小穿透轴施加排斥位移与高度自适应，保障两两零交叠 |
-| 折行溢出与字号下限 | 字号 `>= 13 pt` | 低于 `13 pt` 自动拉升至 `1300`；超出盒高时按阶梯降字号 |
-| WCAG 2.1 对比度 (`wcag_violations`) | 正文 `>= 4.5:1`，大号粗体 `>= 3.0:1` | 解析 `theme1.xml` 与 `clrMap` 计算相对亮度，修复低对比显式色值 |
-| 讲稿去重与隔离 (`dup_notes`) | `== 0` | 拦截空备注、重复备注及高度复读正文备注，重建页级专属过渡与 Q&A 口播 |
-| 未改页零漂移 (`untouched_drift`) | `== 0` | 与 `baseline_snapshot.json` 逐页比对，确认 `keep` 页标题、正文与母版零变化 |
+| 折行溢出与字号下限 (`text_overflows` / `font_floor`) | 字号 `>= 13 pt` | 低于 `13 pt` 自动拉升至 `1300`；超出盒高时阶梯降字号并安全扩高 |
+| 视觉密度与留白 (`visual_density_ok`) | 全稿每页要点 `<= 5`（推荐 `<= 4`）、占比 `<= 0.72`、零截断 | 60×34 网格并集计算渲染面积占比，超限时对称均衡拆页（绝不产 1 要点孤儿页）或降字号留白 |
+| 全链路 WCAG 2.1 对比度 (`wcag_violations` / `min_wcag_contrast_ratio`) | 正文、表头/单元格、图表标签均 `>= 4.5:1`（大号粗体 `>= 3.0:1`） | 解析 `theme1.xml`、`clrMap`、`<a:tbl>` 与 `chartN.xml`，修复低对比显式色值并报告最小对比度 |
+| 嵌入媒体与未改页零漂移 (`missing_media` / `untouched_drift`) | `== 0` | 核验全部 `<a:blip>` 存在且 `keep` 页与基线逐页完全一致 |
+| 讲稿去重与隔离 (`dup_notes` / `notes_body_copy`) | `== 0` | 拦截空/重复/照搬正文备注，重建页级专属过渡与 Q&A 口播 |
 
-## 3. 渲染预览、引文核查与 `result.json` 压缩契约
+## 3. 渲染预览、比特级哈希同步与 `result.json` 压缩契约
 
-- **多级渲染预览**：优先调用 `soffice --headless --convert-to pdf` + `PyMuPDF`/`pdftoppm` 导出 `deck.pdf` 与 `previews/slide_NN.png`；无 LibreOffice 时自动回退 Pillow XML 渲染器或纯标准库 PNG/PDF 渲染器，并如实上报 `office_renderer_available` 与 `renderer_backend`。
-- **引文与数值守恒**：核对 `evidence-map.json` 每条 `quote` 是否逐字命中 `/app/work/evidence_ledger.txt`（轻微空白或拼写漂移自动按定位回正），并统计幻灯片数值与 CSV 单元格的原文守恒率。
-- **动态双契约绑定与结构化压缩**：同时兼容路径对象型（`{"type": "path"}`）与扁平中文描述型 `output_contract`；通过四级结构化字段瘦身将 `result.json` 稳定控制在 `<= 18,000 B`（严禁裸字节截断破坏 JSON 合法性），并自动清除任何宿主机路径。
-- **三态无崩溃退出**：面对缺失输入目录、空 `{}` 契约或损坏 JSON/PDF，统一落盘诚实 `insufficient_input` / `input_error` 状态并以退出码 `0` 结束。
+- **多级渲染与人工确认标记**：优先调用 `soffice --headless --convert-to pdf` + `PyMuPDF`/`pdftoppm` 导出 `deck.pdf` 与 150 DPI `previews/slide_NN.png`；无 LibreOffice 时自动回退 Pillow XML 或纯标准库 PNG/PDF 渲染器，在 `pdf_export.status` 如实记录 `exported` / `unavailable_in_runtime` 并固定输出 `manual_confirmation.status = "pending_human_review"`。
+- **后置哈希全同步**：`--autofix` 写盘冻结后重算最终 `deck.pptx` 64 位 SHA-256 及逐页规范化 `after_xml_sha256`，联动刷新差分日志、导出核验、复核报告与 `result.json`。
+- **引文回正与数值守恒**：核对 `evidence_ledger.txt` 逐字引文（含起始稿 `D01` 条目），采用严格词边界最长优先正则校验数值与物理单位守恒率。
+- **动态双契约绑定与三态无崩溃退出**：路径对象型契约将 `compliance_checks`（含 `visual_density_ok`、`max_slide_area_occupancy`、`min_wcag_contrast_ratio`）置于前 4,000 B 且严控 `< 7,400 B`；扁平描述型契约去除冗余嵌套、紧凑控制在 `10–14 KB`；若既有报告存在页数或哈希偏差，自动前置 `Final Verified Slide Count & Slide Map` 对齐横幅；缺失/空/损坏输入及超长单行文本均以退出码 `0` 快速诚实落盘。

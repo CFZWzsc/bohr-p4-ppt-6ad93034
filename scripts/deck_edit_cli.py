@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""SlideAtelier CLI entrypoint: intake, compose, verify, safe-run, and 12-case --selftest."""
+"""SlideAtelier CLI entrypoint: intake, compose, verify, finalize, safe-run, and 24-case --selftest."""
 from __future__ import annotations
 
 import argparse
@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+import time
 from typing import Any
 import xml.etree.ElementTree as ET
 import zipfile
@@ -132,7 +133,7 @@ def _cmd_safe_run(args: argparse.Namespace) -> int:
 
 
 # ---------------------------------------------------------------------------
-# Comprehensive 12-test adversarial self-test suite (zero writes to pkg_dir)
+# Comprehensive 24-test adversarial self-test suite (zero writes to pkg_dir)
 # ---------------------------------------------------------------------------
 def _make_sample_png(path: Path) -> None:
     buf = bytes([27, 54, 93]) * (120 * 80)
@@ -982,6 +983,393 @@ def run_selftest() -> int:
 
         _run_case("20_numeric_unit_boundaries", t20_numeric_unit_boundaries)
 
+        # Test 21: Visual density auto-split, occupancy <= 0.72, compliance_checks surface, and truncation trap
+        def t21_visual_density_autofix_and_occupancy_gate() -> str:
+            base = root / "t21"
+            inp, wrk, out = base / "in", base / "work", base / "out"
+            inp.mkdir(parents=True)
+            (inp / "case.json").write_text(
+                json.dumps(
+                    {
+                        "case_id": "ST-21-DENSITY",
+                        "output_contract": {
+                            "deck": {"type": "path"},
+                            "export_verification": {"type": "path"},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (inp / "paper.md").write_text(
+                "Adaptive quantization reduces power by 54.6% to 14.2 mW across 240 seismic events.\n",
+                encoding="utf-8",
+            )
+            IntakeOrchestrator().run(inp, wrk, out)
+            seven_bullets = [
+                f"Verified observation {i}: adaptive bit-width allocation holds picking accuracy within 0.018 s at {14.2 + i * 0.1:.1f} mW."
+                for i in range(1, 8)
+            ]
+            write_json_utf8(
+                wrk / "slide_plan.json",
+                {
+                    "mode": "fresh_generation",
+                    "language": "en-US",
+                    "slides": [
+                        {
+                            "slide_number": 1,
+                            "role": "quantitative_results",
+                            "action": "generate",
+                            "title": "Adaptive Quantization Cuts Power to 14.2 mW Without Losing Accuracy",
+                            "bullets": seven_bullets,
+                            "speaker_notes": "Present the power-accuracy tradeoff cleanly across split slides so audiences never face a wall of text.",
+                            "provenance": [{"source_id": "S1", "locator": "S1:L001", "quote": "Adaptive quantization reduces power by 54.6% to 14.2 mW across 240 seismic events."}],
+                        }
+                    ],
+                },
+            )
+            CompositionOrchestrator().run(inp, wrk, out)
+            ver = VerificationExporter().run(inp, wrk, out, autofix=True)
+            res = json.loads((out / "result.json").read_text(encoding="utf-8"))
+            cc = res.get("compliance_checks") or {}
+            assert ver["ok"] is True and ver["slides"] >= 2
+            assert cc.get("visual_density_ok") is True
+            assert float(cc.get("max_slide_area_occupancy", 1.0)) <= 0.72
+            assert float(cc.get("min_wcag_contrast_ratio", 0.0)) >= 4.5
+            assert int(cc.get("truncation_violations", 1)) == 0
+
+            # Negative trap: raw PPTX with 7 bullets + mid-word truncation + oversized dense text
+            trap_p = root / "t21_trap.pptx"
+            trap_bullets = [
+                f"Dense paragraph line {k} describing telemetry calibration parameters across multi-channel edge quantiz..."
+                for k in range(1, 8)
+            ]
+            _make_base_pptx(trap_p, [("Results", trap_bullets, "Distinct trap note for density audit.")])
+            trap_audit = OoxmlAuditEngine().inspect_and_fix(trap_p, autofix=False)
+            tm = trap_audit["metrics"]
+            assert tm["visual_density_ok"] is False
+            assert tm["bullet_density_violations"] >= 1
+            assert tm["truncation_violations"] >= 1
+            assert tm["generic_title_warnings"] >= 1
+            return (
+                f"split_slides={ver['slides']}, occ={cc['max_slide_area_occupancy']}, "
+                f"min_cr={cc['min_wcag_contrast_ratio']}, trap_caught=True"
+            )
+
+        _run_case("21_visual_density_autofix_and_occupancy_gate", t21_visual_density_autofix_and_occupancy_gate)
+
+        # Test 22: Hard WCAG >= 4.5:1 contrast & font-floor audit/autofix on BOTH native <a:tbl> AND <c:chart> XML
+        def t22_chart_and_table_wcag_contrast_audit() -> str:
+            base = root / "t22"
+            inp, wrk, out = base / "in", base / "work", base / "out"
+            inp.mkdir(parents=True)
+            (inp / "case.json").write_text(json.dumps({"case_id": "ST-22-CONTRAST"}), encoding="utf-8")
+            (inp / "study.md").write_text("Catalyst A reaches 91.5% selectivity vs 62.0% for Catalyst B.\n", encoding="utf-8")
+            (inp / "cat.csv").write_text("Catalyst,Selectivity_pct\nCatA,91.5\nCatB,62.0\n", encoding="utf-8")
+            IntakeOrchestrator().run(inp, wrk, out)
+            write_json_utf8(
+                wrk / "slide_plan.json",
+                {
+                    "mode": "fresh_generation",
+                    "language": "en-US",
+                    "slides": [
+                        {
+                            "slide_number": 1,
+                            "role": "quantitative_results",
+                            "action": "generate",
+                            "title": "Catalyst A Lifts Selectivity to 91.5% Over Baseline",
+                            "bullets": ["Catalyst A reaches 91.5% selectivity vs 62.0% for Catalyst B."],
+                            "visual_mode": "redraw_from_data",
+                            "table_spec": {"headers": ["Catalyst", "Selectivity_pct"], "rows": [["CatA", "91.5"], ["CatB", "62.0"]], "caption": "Source: cat.csv"},
+                            "chart_spec": {"chart_type": "bar", "title": "Selectivity (%)", "source_ref": "cat.csv"},
+                            "speaker_notes": "Highlight the selectivity delta shown in both the native bar chart and the paired exact table.",
+                        }
+                    ],
+                },
+            )
+            CompositionOrchestrator().run(inp, wrk, out)
+            deck_p = out / "deck.pptx"
+            # Corrupt BOTH table cell text and chart1.xml title text to low-contrast #DCDCDC on light bg + 9pt font
+            with zipfile.ZipFile(deck_p, "r") as zin:
+                parts = {n: zin.read(n) for n in zin.namelist()}
+            s1 = ET.fromstring(parts["ppt/slides/slide1.xml"])
+            patched_tbl = False
+            for tc in s1.findall(f".//{{{NS_A}}}tbl/{{{NS_A}}}tr/{{{NS_A}}}tc"):
+                tc_pr = tc.find(f"{{{NS_A}}}tcPr")
+                sf_bg = tc_pr.find(f"{{{NS_A}}}solidFill/{{{NS_A}}}srgbClr") if tc_pr is not None else None
+                if sf_bg is not None and sf_bg.attrib.get("val", "").upper() == "FFFFFF":
+                    for rpr in tc.findall(f".//{{{NS_A}}}rPr"):
+                        rpr.attrib["sz"] = "900"
+                        sf = rpr.find(f"{{{NS_A}}}solidFill")
+                        if sf is None:
+                            sf = ET.SubElement(rpr, qn("a", "solidFill"))
+                        for ch in list(sf):
+                            sf.remove(ch)
+                        ET.SubElement(sf, qn("a", "srgbClr"), {"val": "DCDCDC"})
+                        patched_tbl = True
+                    break
+            assert patched_tbl is True
+            parts["ppt/slides/slide1.xml"] = ET.tostring(s1, encoding="utf-8", xml_declaration=True)
+
+            chart_part = next(n for n in parts if n.startswith("ppt/charts/chart") and n.endswith(".xml"))
+            croot = ET.fromstring(parts[chart_part])
+            patched_chart = False
+            for tag in ("rPr", "defRPr"):
+                for rpr in croot.findall(f".//{{{NS_A}}}{tag}"):
+                    rpr.attrib["sz"] = "900"
+                    sf = rpr.find(f"{{{NS_A}}}solidFill")
+                    if sf is None:
+                        sf = ET.SubElement(rpr, qn("a", "solidFill"))
+                    for ch in list(sf):
+                        sf.remove(ch)
+                    ET.SubElement(sf, qn("a", "srgbClr"), {"val": "DCDCDC"})
+                    patched_chart = True
+                    break
+                if patched_chart:
+                    break
+            assert patched_chart is True
+            parts[chart_part] = ET.tostring(croot, encoding="utf-8", xml_declaration=True)
+            with zipfile.ZipFile(deck_p, "w", zipfile.ZIP_DEFLATED) as zout:
+                for k, v in parts.items():
+                    zout.writestr(k, v)
+
+            pre = OoxmlAuditEngine().inspect_and_fix(deck_p, autofix=False)
+            pm = pre["metrics"]
+            assert pm["table_contrast_violations"] >= 1
+            assert pm["chart_contrast_violations"] >= 1
+            assert pm["min_wcag_contrast_ratio"] < 4.5
+            post = OoxmlAuditEngine().inspect_and_fix(deck_p, autofix=True)
+            am = post["metrics"]
+            assert am["table_contrast_violations"] == 0
+            assert am["chart_contrast_violations"] == 0
+            assert am["wcag_violations"] == 0
+            assert am["font_floor_violations"] == 0
+            assert am["min_wcag_contrast_ratio"] >= 4.5
+            return (
+                f"tbl_cr={pm['table_contrast_violations']}->0, "
+                f"chart_cr={pm['chart_contrast_violations']}->0, "
+                f"min_cr={pm['min_wcag_contrast_ratio']}->{am['min_wcag_contrast_ratio']}"
+            )
+
+        _run_case("22_chart_and_table_wcag_contrast_audit", t22_chart_and_table_wcag_contrast_audit)
+
+        # Test 23: Restored package/ schema aliases (edit_plan.json, localized_edit, prompt.md, source_slide_no, headline, figure_mode, chart_spec.type, chunk_id, edits[], edit_log)
+        def t23_package_schema_aliases_parity() -> str:
+            base = root / "t23"
+            inp, wrk, out = base / "in", base / "work", base / "out"
+            inp.mkdir(parents=True)
+            _make_base_pptx(
+                inp / "initial_v0.pptx",
+                [
+                    ("Sodium Cathode Cover Retained", ["Baseline P2-Na cathode at 142.5 mAh/g"], "Original untouched cover script."),
+                    ("Old Draft Results", ["Placeholder numbers to replace"], "Draft slide 2 note."),
+                ],
+            )
+            (inp / "prompt.md").write_text(
+                "Perform localized edit on initial_v0.pptx: keep slide 1, update slide 2 with line chart from cycle.csv.\n",
+                encoding="utf-8",
+            )
+            (inp / "cycle.csv").write_text("Cycle,Retention_pct\nC100,96.4\nC300,93.1\n", encoding="utf-8")
+            (inp / "case.json").write_text(
+                json.dumps(
+                    {
+                        "id": "ST-23-ALIASES",
+                        "output_contract": {
+                            "deck": {"type": "path"},
+                            "edit_log": {"type": "path"},
+                            "slide_export_checks": {"type": "path"},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            IntakeOrchestrator().run(inp, wrk, out)
+            ledger_txt = (wrk / "evidence_ledger.txt").read_text(encoding="utf-8")
+            assert "[D01:L001] Sodium Cathode Cover Retained" in ledger_txt
+            # Write edit_plan.json (package/ filename alias) using package/ field aliases exclusively!
+            write_json_utf8(
+                wrk / "edit_plan.json",
+                {
+                    "mode": "localized_edit",
+                    "language": "en-US",
+                    "slides": [
+                        {
+                            "action": "keep",
+                            "source_slide_no": 1,
+                            "role": "question",
+                            "kind": "overview",
+                            "evidence": [{"chunk_id": "D01:L002", "quote": "Baseline P2-Na cathode at 142.5 mAh/g"}],
+                            "rationale": "Preserve approved opening slide byte-intact.",
+                        },
+                        {
+                            "action": "edit",
+                            "source_slide_no": 2,
+                            "role": "result",
+                            "kind": "content",
+                            "headline": "Retention Remains 93.1% Through 300 Cycles",
+                            "bullets": ["Retention holds at 96.4% (C100) and 93.1% (C300)."],
+                            "figure_mode": "redraw_from_data",
+                            "exhibit_ref": "cycle.csv",
+                            "chart_spec": {"type": "line", "title": "Cycle Retention (%)", "source_ref": "cycle.csv"},
+                            "notes": "Contrast the flat retention trajectory from cycle 100 to cycle 300 for battery reviewers.",
+                            "evidence": [{"chunk_id": "T1:R002", "quote": "C300 | 93.1"}],
+                            "rationale": "Bound native line chart from cycle.csv in place.",
+                        },
+                    ],
+                    "edits": [
+                        {
+                            "edit_id": "E001",
+                            "operation": "swap_figure",
+                            "instruction": "Bind line chart from cycle.csv on Slide 2",
+                            "target": "slide 2",
+                            "before": "Placeholder numbers to replace",
+                            "after": "Retention holds at 96.4% (C100) and 93.1% (C300).",
+                            "reason": "Replace draft text with verified cycling curve",
+                            "status": "applied",
+                        }
+                    ],
+                },
+            )
+            CompositionOrchestrator().run(inp, wrk, out)
+            ver = VerificationExporter().run(inp, wrk, out, autofix=True)
+            assert ver["ok"] is True and ver["native_charts"] == 1 and ver["quote_rate"] == 1.0
+            # Verify canonical edit-log.json & slide-export-checks.json with ZERO duplicate alias JSONs
+            assert (out / "edit-log.json").is_file() and not (out / "deck_diff.json").exists()
+            assert (out / "slide-export-checks.json").is_file() and not (out / "deck_audit.json").exists()
+            elog = json.loads((out / "edit-log.json").read_text(encoding="utf-8"))
+            checks = json.loads((out / "slide-export-checks.json").read_text(encoding="utf-8"))
+            res = json.loads((out / "result.json").read_text(encoding="utf-8"))
+            assert elog["untouched_slides_preserved"] is True and elog["edits"][0]["edit_id"] == "E001"
+            assert checks["manual_confirmation"]["status"] == "pending_human_review"
+            assert res["case_id"] == "ST-23-ALIASES"
+            assert res["edit_log"] == {"type": "path", "value": "edit-log.json"}
+            assert res["slide_export_checks"] == {"type": "path", "value": "slide-export-checks.json"}
+            return f"aliases_ok=True, charts={ver['native_charts']}, quote_rate={ver['quote_rate']}, edit_log=edit-log.json"
+
+        _run_case("23_package_schema_aliases_parity", t23_package_schema_aliases_parity)
+
+        # Test 24: Symmetric 8->4+4 split (zero 1-bullet orphan), report count reconciliation, 2MB single-line stress <5s, flat result <=14KB
+        def t24_symmetric_split_2mb_stress_and_flat_budget() -> str:
+            # 24a: 8-bullet recap slide splits symmetrically into 4+4 (NEVER 7+1), inherits natural parent notes, and reconciles mismatched report
+            base_a = root / "t24a"
+            inp_a, wrk_a, out_a = base_a / "in", base_a / "work", base_a / "out"
+            inp_a.mkdir(parents=True)
+            (inp_a / "case.json").write_text(
+                json.dumps(
+                    {
+                        "case_id": "ST-24A-SYM",
+                        "output_contract": {
+                            "case_id": "",
+                            "status": "",
+                            "slide_outline": "页级主张结构",
+                            "editable_source": "可编辑源文件",
+                            "export_artifact": "导出清单",
+                            "page_evidence_map": "逐页证据映射",
+                            "render_and_version_log": "版本与渲染记录",
+                            "compliance_checks": "合规自检",
+                            "content_map": "内容映射",
+                            "exceptions": "异常列表",
+                        },
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            (inp_a / "study.md").write_text(
+                "# 双通道单原子催化综述\nCu1-N3-O1 实现 87.4% 甲烷选择性与 64.8 umol g^-1 h^-1 产率。\n",
+                encoding="utf-8",
+            )
+            (inp_a / "metrics.csv").write_text("Cat,Selectivity_pct,Yield_umol_g_h\nOurs,87.4,64.8\nBase,42.3,11.4\n", encoding="utf-8")
+            IntakeOrchestrator().run(inp_a, wrk_a, out_a)
+            eight_recap_bullets = [
+                f"核心实测结论 {k}：在标准光催化工况下稳定复现 {80.0 + k * 0.8:.1f}% 指标且满足边界约束。"
+                for k in range(1, 9)
+            ]
+            write_json_utf8(
+                wrk_a / "slide_plan.json",
+                {
+                    "mode": "fresh_generation",
+                    "language": "zh-CN",
+                    "slides": [
+                        {
+                            "slide_number": 1,
+                            "role": "recap",
+                            "kind": "recap",
+                            "action": "generate",
+                            "title": "全稿核心实验证据与工况边界综合回顾",
+                            "bullets": eight_recap_bullets,
+                            "speaker_notes": "本页首先梳理催化剂活性中心与选择性增益的定量主线。其次重点提示高压反应条件与长期稳定性的验证边界。",
+                            "provenance": [{"source_id": "S1", "locator": "S1:L002", "quote": "Cu1-N3-O1 实现 87.4% 甲烷选择性与 64.8 umol g^-1 h^-1 产率。"}],
+                        }
+                    ],
+                },
+            )
+            # Simulate an agent writing a pre-finalize report with mismatched "共生成 1 页" count!
+            out_a.mkdir(parents=True, exist_ok=True)
+            (out_a / "evidence-and-diff-report.md").write_text(
+                "# 预写复核报告\n\n本稿共生成 1 页幻灯片用于回顾全部实验数据，详见后续表格与引文定位说明，保证满足汇报需求。\n" * 3,
+                encoding="utf-8",
+            )
+            CompositionOrchestrator().run(inp_a, wrk_a, out_a)
+            ver_a = VerificationExporter().run(inp_a, wrk_a, out_a, autofix=True)
+            bp_a = json.loads((wrk_a / "normalized_blueprint.json").read_text(encoding="utf-8"))
+            chunk_lens = [len(s["bullets"]) for s in bp_a["slides"]]
+            assert chunk_lens == [4, 4], f"expected symmetric [4, 4], got {chunk_lens}"
+            assert all(len(s["speaker_notes"]) > 20 and "Walk the audience" not in s["speaker_notes"] for s in bp_a["slides"])
+            audit_a = json.loads((out_a / "deck_audit.json").read_text(encoding="utf-8"))
+            assert audit_a["ooxml_audit"]["metrics"]["max_bullets_on_slide"] <= 5
+            assert audit_a["ooxml_audit"]["metrics"]["bullet_density_violations"] == 0
+            assert not any(f["code"] == "A10_BULLET_DENSITY" for f in audit_a["ooxml_audit"]["findings"])
+            rep_txt = (out_a / "evidence-and-diff-report.md").read_text(encoding="utf-8")
+            diff_a = json.loads((out_a / "deck_diff.json").read_text(encoding="utf-8"))
+            assert "Final Verified Slide Count & Slide Map" in rep_txt
+            assert "final_slides=2" in rep_txt and diff_a["v1_sha256"] in rep_txt
+            assert ver_a["result_bytes"] <= 14000, f"flat result.json too large: {ver_a['result_bytes']}"
+            res_a = json.loads((out_a / "result.json").read_text(encoding="utf-8"))
+            assert "compliance_checks" in res_a and "per_slide_xml_hashes" in res_a["render_and_version_log"]
+
+            # 24b: Pathological 2 MB single-line .md stress test (must complete cleanly in < 5s & flat result <= 14KB)
+            base_b = root / "t24b"
+            inp_b, wrk_b, out_b = base_b / "in", base_b / "work", base_b / "out"
+            inp_b.mkdir(parents=True)
+            (inp_b / "case.json").write_text(
+                json.dumps(
+                    {
+                        "case_id": "ST-24B-2MB",
+                        "output_contract": {
+                            "case_id": "",
+                            "status": "",
+                            "slide_outline": "页级大纲",
+                            "editable_source": "源文件",
+                            "export_artifact": "导出件",
+                            "page_evidence_map": "证据映射",
+                            "render_and_version_log": "版本记录",
+                            "compliance_checks": "合规检查",
+                            "exceptions": "异常列表",
+                        },
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            unit_seg = "Single-line seismic telemetry achieved 14.5 mW power and 93.1% detection accuracy across 240 events. "
+            (inp_b / "mega_single_line.md").write_text(unit_seg * 21500, encoding="utf-8")
+            assert (inp_b / "mega_single_line.md").stat().st_size >= 2_000_000
+            t0 = time.perf_counter()
+            IntakeOrchestrator().run(inp_b, wrk_b, out_b)
+            CompositionOrchestrator().run(inp_b, wrk_b, out_b)
+            ver_b = VerificationExporter().run(inp_b, wrk_b, out_b, autofix=True)
+            elapsed = time.perf_counter() - t0
+            assert ver_b["ok"] is True and elapsed < 5.0, f"2MB stress slow/failed: elapsed={elapsed:.2f}s ver={ver_b}"
+            assert ver_b["result_bytes"] <= 14000, f"flat result.json > 14KB: {ver_b['result_bytes']}"
+            bp_b_size = (wrk_b / "normalized_blueprint.json").stat().st_size
+            assert bp_b_size < 65536, f"normalized_blueprint bloated: {bp_b_size}B"
+            return (
+                f"sym_split={chunk_lens}, report_synced=True, "
+                f"2mb_time={elapsed:.2f}s, flat_bytes={ver_b['result_bytes']}<=14000"
+            )
+
+        _run_case("24_symmetric_split_2mb_stress_and_flat_budget", t24_symmetric_split_2mb_stress_and_flat_budget)
+
     passed = sum(1 for r in results if r["ok"])
     summary = {"ok": passed == len(results), "passed": passed, "total": len(results), "results": results}
     print(json.dumps(summary, ensure_ascii=False, indent=2))
@@ -990,7 +1378,7 @@ def run_selftest() -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="SlideAtelier Academic PPT Generation & Iterative Edit CLI")
-    parser.add_argument("--selftest", action="store_true", help="Run 12 offline adversarial self-tests")
+    parser.add_argument("--selftest", action="store_true", help="Run 24 offline adversarial self-tests")
     sub = parser.add_subparsers(dest="command")
 
     for name in ("intake", "compose", "verify", "finalize", "safe-run"):

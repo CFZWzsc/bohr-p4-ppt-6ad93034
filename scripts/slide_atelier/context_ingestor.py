@@ -7,6 +7,7 @@ import csv
 from dataclasses import asdict, dataclass, field
 import io
 import json
+import logging
 from pathlib import Path
 import posixpath
 import re
@@ -494,16 +495,61 @@ class CorpusExtractor:
         self.work_dir = work_dir
         self.warnings: list[str] = []
 
+    @staticmethod
+    def _segment_long_lines(raw_text: str, max_line_len: int = 400, max_lines: int = 260) -> list[str]:
+        """Split pathological single-line megabyte text cleanly at sentence/space boundaries <= 400 chars."""
+        out: list[str] = []
+        for raw_ln in raw_text.splitlines():
+            ln = raw_ln.strip()
+            if not ln:
+                continue
+            while len(ln) > max_line_len and len(out) < max_lines:
+                window = ln[:max_line_len]
+                # Prefer splitting at sentence end, else whitespace, else hard boundary
+                cut = -1
+                for sep in ("。", "！", "？", ". ", "; ", "；", ", ", "，", " "):
+                    pos = window.rfind(sep)
+                    if pos >= max_line_len // 2:
+                        cut = pos + len(sep)
+                        break
+                if cut <= 0:
+                    cut = max_line_len
+                part = ln[:cut].strip()
+                if part:
+                    out.append(part)
+                ln = ln[cut:].strip()
+            if ln and len(out) < max_lines:
+                out.append(ln)
+            if len(out) >= max_lines:
+                break
+        return out
+
     def extract_text_file(self, path: Path, source_id: str, rel_path: str) -> SourceDocument:
         raw = path.read_bytes()
+        warns: list[str] = []
+        # Bound decoding on pathological multi-MB text files to finish in milliseconds
+        max_raw_bytes = 512 * 1024
+        if len(raw) > max_raw_bytes:
+            warns.append(f"oversized_text_bounded:{rel_path}({len(raw)}B)")
+            raw = raw[:max_raw_bytes]
         text = ""
         for enc in ("utf-8-sig", "utf-8", "gb18030", "latin-1"):
             try:
-                text = raw.decode(enc)
+                text = raw.decode(enc, errors="ignore" if len(raw) >= max_raw_bytes else "strict")
                 break
             except UnicodeDecodeError:
                 continue
-        lines = [ln.rstrip() for ln in text.splitlines() if ln.strip()]
+        if path.suffix.lower() == ".tex":
+            text = re.sub(r"(?<!\\)%[^\n]*", "", text)
+            text = re.sub(
+                r"\\(?:textbf|textit|emph|caption|section\*?|subsection\*?|subsubsection\*?)\{([^}]*)\}",
+                r"\1",
+                text,
+            )
+            text = re.sub(r"\\[a-zA-Z]+\*?(?:\[[^\]]*\])?", " ", text)
+            text = re.sub(r"[{}]", " ", text)
+        lines = self._segment_long_lines(text, max_line_len=400, max_lines=260)
+        bounded_text = "\n".join(lines[:200])[:60000]
         return SourceDocument(
             source_id=source_id,
             rel_path=rel_path,
@@ -511,26 +557,54 @@ class CorpusExtractor:
             extractor="stdlib_text",
             char_count=len(text),
             lines=lines,
-            numbers=extract_numeric_tokens(text),
+            numbers=extract_numeric_tokens(bounded_text),
+            warnings=warns,
         )
 
-    def extract_pdf_file(self, path: Path, source_id: str, rel_path: str) -> SourceDocument:
+    def extract_pdf_file(
+        self,
+        path: Path,
+        source_id: str,
+        rel_path: str,
+        extracted_images_out: list[Path] | None = None,
+    ) -> SourceDocument:
         warns: list[str] = []
-        # Check work_dir pre-extracted fallback first if PDF extraction yields empty text
         extracted = ""
         backend = "none"
 
-        # Tier 1: guarded PyMuPDF (fitz)
+        # Tier 1: guarded PyMuPDF (fitz) — text + embedded high-res figure extraction
         try:
             import fitz  # type: ignore
 
             try:
                 with fitz.open(str(path)) as doc:
-                    if doc.needs_pass:
+                    if doc.needs_pass and not doc.authenticate(""):
                         warns.append(f"pdf_encrypted:{rel_path}")
                     else:
-                        pages = [f"[Page {i + 1}] {pg.get_text('text').strip()}" for i, pg in enumerate(doc)]
-                        extracted = "\n".join(p for p in pages if p.strip())
+                        pages = []
+                        fig_dest = self.work_dir / "extracted_figs"
+                        for i, pg in enumerate(doc):
+                            ptxt = pg.get_text("text").strip()
+                            if ptxt:
+                                pages.append(f"[Page {i + 1}] {ptxt}")
+                            if extracted_images_out is not None and len(extracted_images_out) < 10:
+                                for img_i, info in enumerate(pg.get_images(full=True)):
+                                    if len(extracted_images_out) >= 10:
+                                        break
+                                    try:
+                                        img_dict = doc.extract_image(info[0])
+                                        w_i = int(img_dict.get("width", 0))
+                                        h_i = int(img_dict.get("height", 0))
+                                        raw_img = img_dict.get("image", b"")
+                                        if w_i >= 200 and h_i >= 140 and len(raw_img) >= 3000:
+                                            fig_dest.mkdir(parents=True, exist_ok=True)
+                                            ext_i = str(img_dict.get("ext", "png")).lower()
+                                            out_fig = fig_dest / f"{path.stem}_p{i + 1}_f{img_i + 1}.{ext_i}"
+                                            out_fig.write_bytes(raw_img)
+                                            extracted_images_out.append(out_fig)
+                                    except Exception:  # noqa: BLE001
+                                        continue
+                        extracted = "\n".join(pages)
                         backend = "pymupdf"
             except Exception as exc:  # noqa: BLE001
                 warns.append(f"pymupdf_error:{type(exc).__name__}")
@@ -542,8 +616,9 @@ class CorpusExtractor:
             try:
                 import pypdf  # type: ignore
 
+                logging.getLogger("pypdf").setLevel(logging.ERROR)
                 try:
-                    reader = pypdf.PdfReader(str(path))
+                    reader = pypdf.PdfReader(str(path), strict=False)
                     if reader.is_encrypted:
                         warns.append(f"pdf_encrypted:{rel_path}")
                     else:
@@ -579,7 +654,8 @@ class CorpusExtractor:
         if not extracted.strip():
             warns.append(f"pdf_no_extractable_text:{rel_path}")
 
-        lines = [ln.rstrip() for ln in extracted.splitlines() if ln.strip()]
+        lines = self._segment_long_lines(extracted[:250000], max_line_len=400, max_lines=260)
+        bounded_text = "\n".join(lines[:200])[:60000]
         return SourceDocument(
             source_id=source_id,
             rel_path=rel_path,
@@ -587,7 +663,7 @@ class CorpusExtractor:
             extractor=backend,
             char_count=len(extracted),
             lines=lines,
-            numbers=extract_numeric_tokens(extracted),
+            numbers=extract_numeric_tokens(bounded_text),
             warnings=warns,
         )
 
@@ -777,11 +853,28 @@ class IntentAnalyzer:
 class IntakeOrchestrator:
     """Runs one-shot intake inspection and writes work_brief.md, evidence_ledger.txt, baseline_snapshot.json."""
 
+    @staticmethod
+    def _discover_system_fonts() -> list[str]:
+        fc = shutil.which("fc-list")
+        if not fc:
+            return []
+        try:
+            proc = subprocess.run([fc, ":", "family"], capture_output=True, text=True, timeout=8)
+            if proc.returncode != 0:
+                return []
+            found = {seg.strip() for ln in proc.stdout.splitlines() for seg in ln.split(",") if seg.strip()}
+            return sorted(found)[:120]
+        except Exception:  # noqa: BLE001
+            return []
+
     def run(self, input_dir: Path, work_dir: Path, out_dir: Path) -> dict[str, Any]:
         work_dir.mkdir(parents=True, exist_ok=True)
         out_dir.mkdir(parents=True, exist_ok=True)
 
         diagnostics: list[str] = []
+        case_path = input_dir if input_dir.is_file() else (input_dir / "case.json")
+        if input_dir.is_file():
+            input_dir = input_dir.parent
         if not input_dir.is_dir():
             diagnostics.append("input_dir_missing")
             return self._emit_degraded(
@@ -792,14 +885,23 @@ class IntakeOrchestrator:
                 diagnostics=diagnostics,
             )
 
-        case_path = input_dir / "case.json"
         raw_case, case_err = read_json_safe(case_path)
         case_obj: dict[str, Any] = raw_case if isinstance(raw_case, dict) else {}
         if case_err:
             diagnostics.append(f"case_json:{case_err}")
 
-        task_path = input_dir / "task.md"
-        task_text = task_path.read_text(encoding="utf-8", errors="replace") if task_path.is_file() else ""
+        task_text = ""
+        task_md_present = False
+        for tname in ("task.md", "prompt.md", "edit_instructions.md"):
+            tp = input_dir / tname
+            if tp.is_file():
+                task_text = tp.read_text(encoding="utf-8-sig", errors="replace")
+                task_md_present = True
+                break
+        if not task_text and isinstance(case_obj.get("task_instruction"), str):
+            task_text = case_obj["task_instruction"]
+        elif not task_text and isinstance(case_obj.get("prompt"), str):
+            task_text = case_obj["prompt"]
 
         extractor = CorpusExtractor(input_dir, work_dir)
         pptx_reader = PptxSnapshotReader()
@@ -808,6 +910,7 @@ class IntakeOrchestrator:
         tables: list[TableAsset] = []
         images: list[ImageAsset] = []
         decks: list[DeckAssetProfile] = []
+        pdf_extracted_figs: list[Path] = []
 
         doc_seq = 1
         tbl_seq = 1
@@ -815,16 +918,17 @@ class IntakeOrchestrator:
         all_files = sorted(p for p in input_dir.rglob("*") if p.is_file())
         for fp in all_files:
             rel = fp.relative_to(input_dir).as_posix()
-            if rel in {"case.json"}:
+            if rel.lower() in {"case.json", "task.md", "prompt.md", "edit_instructions.md", "desktop.ini"}:
                 continue
             ext = fp.suffix.lower()
             match ext:
                 case e if e in TEXT_EXTS:
                     doc = extractor.extract_text_file(fp, f"S{doc_seq}", rel)
                     documents.append(doc)
+                    diagnostics.extend(doc.warnings)
                     doc_seq += 1
                 case ".pdf":
-                    doc = extractor.extract_pdf_file(fp, f"S{doc_seq}", rel)
+                    doc = extractor.extract_pdf_file(fp, f"S{doc_seq}", rel, extracted_images_out=pdf_extracted_figs)
                     documents.append(doc)
                     diagnostics.extend(doc.warnings)
                     doc_seq += 1
@@ -858,7 +962,13 @@ class IntakeOrchestrator:
                     images.append(extractor.inspect_image(fp, f"IMG{img_seq}", rel))
                     img_seq += 1
                 case e if e in DECK_EXTS:
-                    role = "template" if ext == ".potx" or "template" in rel.lower() else "candidate_deck"
+                    low_rel = rel.lower()
+                    if ext == ".potx" or any(k in low_rel for k in ("template", "theme", "master", "style")):
+                        role = "template"
+                    elif any(k in low_rel for k in ("start", "draft", "existing", "initial", "v0", "source")):
+                        role = "starting_deck"
+                    else:
+                        role = "candidate_deck"
                     prof = pptx_reader.inspect(fp, rel, role)
                     if prof is not None:
                         decks.append(prof)
@@ -866,6 +976,30 @@ class IntakeOrchestrator:
                         diagnostics.append(f"unreadable_deck:{rel}")
                 case _:
                     continue
+
+        # Register figures extracted from PDFs into image asset catalog
+        for pfig in pdf_extracted_figs:
+            images.append(extractor.inspect_image(pfig, f"IMG{img_seq}", f"extracted_figs/{pfig.name}"))
+            img_seq += 1
+
+        # Fallback: extract inline manuscript text from case.json if no external documents produced text
+        if not any(d.char_count > 0 for d in documents):
+            for inline_k in ("material", "paper_text", "content", "abstract"):
+                val = case_obj.get(inline_k)
+                if isinstance(val, str) and len(val.strip()) >= 15:
+                    ilines = [ln.strip() for ln in val.splitlines() if ln.strip()]
+                    documents.append(
+                        SourceDocument(
+                            source_id=f"S{doc_seq}",
+                            rel_path=f"case.json:{inline_k}",
+                            kind="inline",
+                            extractor="case_json_inline",
+                            char_count=len(val),
+                            lines=ilines,
+                            numbers=extract_numeric_tokens(val),
+                        )
+                    )
+                    doc_seq += 1
 
         # Refine deck roles (starting_deck vs template)
         for dk in decks:
@@ -877,7 +1011,7 @@ class IntakeOrchestrator:
             any(d.char_count > 0 for d in documents)
             or tables
             or any(len(d.slides) > 0 for d in decks)
-            or str(case_obj.get("task_instruction") or "").strip()
+            or str(case_obj.get("task_instruction") or case_obj.get("prompt") or "").strip()
         )
         if not has_material:
             diagnostics.append("no_readable_materials_or_instruction")
@@ -895,28 +1029,43 @@ class IntakeOrchestrator:
 
         all_numbers: list[str] = []
         seen_nums: set[str] = set()
-        for src_nums in [*(d.numbers for d in documents), *(t.numbers for t in tables)]:
+        deck_num_sources = [sl.numbers for dk in decks for sl in dk.slides]
+        for src_nums in [*(d.numbers for d in documents), *(t.numbers for t in tables), *deck_num_sources]:
             for tok in src_nums:
                 if tok not in seen_nums:
                     seen_nums.add(tok)
                     all_numbers.append(tok)
 
+        installed_fonts = self._discover_system_fonts()
+        installed_low = {f.lower() for f in installed_fonts}
+        font_warnings: list[str] = []
+        if installed_low:
+            active_dk = next((d for d in decks if d.role in {"template", "starting_deck"}), None)
+            if active_dk:
+                for fk in ("major_latin", "minor_latin"):
+                    fname = str(active_dk.theme_fonts.get(fk) or "").strip()
+                    if fname and fname.lower() not in installed_low and not any(fname.lower() in f for f in installed_low):
+                        font_warnings.append(f"missing_theme_font:{fk}={fname}")
+
+        case_id_val = str(case_obj.get("case_id") or case_obj.get("id") or input_dir.name or "unspecified_case")
         snapshot = {
-            "schema": "slide_atelier_baseline_v1",
-            "case_id": str(case_obj.get("case_id") or "unspecified_case"),
+            "schema": "slide_atelier_baseline_v2",
+            "case_id": case_id_val,
             "case": case_obj,
-            "task_md_present": task_path.is_file(),
+            "task_md_present": task_md_present,
             "task_md_text": task_text[:6000],
             "intent": intent,
             "documents": [d.to_meta() for d in documents],
             "tables": [t.to_dict() for t in tables],
             "images": [im.to_dict() for im in images],
             "decks": [dk.to_dict() for dk in decks],
-            "numeric_inventory": all_numbers[:120],
+            "numeric_inventory": all_numbers[:140],
+            "installed_fonts": installed_fonts[:32],
+            "font_warnings": font_warnings,
             "diagnostics": diagnostics,
         }
         write_json_utf8(work_dir / "baseline_snapshot.json", snapshot)
-        self._write_evidence_ledger(work_dir / "evidence_ledger.txt", documents, tables, all_numbers)
+        self._write_evidence_ledger(work_dir / "evidence_ledger.txt", documents, tables, all_numbers, decks)
         self._write_work_brief(work_dir / "work_brief.md", snapshot, documents, tables, images, decks)
 
         # Write safe initial fallback result.json so output contract is valid immediately
@@ -983,20 +1132,35 @@ class IntakeOrchestrator:
         documents: list[SourceDocument],
         tables: list[TableAsset],
         all_numbers: list[str],
+        decks: list[DeckAssetProfile] | None = None,
     ) -> None:
-        buf: list[str] = ["# Evidence Ledger (Verbatim Source Lines & Numeric Inventory)\n"]
+        buf: list[str] = ["# Evidence Ledger (Verbatim Source Lines, Starting Deck Text & Numeric Inventory)\n"]
         for doc in documents:
             buf.append(f"## [{doc.source_id}] {doc.rel_path} ({doc.kind}, via {doc.extractor})\n")
-            for idx, ln in enumerate(doc.lines[:180], start=1):
+            for idx, ln in enumerate(doc.lines[:220], start=1):
                 buf.append(f"[{doc.source_id}:L{idx:03d}] {ln}\n")
         for tbl in tables:
             buf.append(f"\n## [{tbl.table_id}] {tbl.rel_path} (headers={len(tbl.headers)}, rows={len(tbl.rows)})\n")
             buf.append(f"[{tbl.table_id}:H000] " + " | ".join(tbl.headers) + "\n")
             for idx, row in enumerate(tbl.rows[:80], start=1):
                 buf.append(f"[{tbl.table_id}:R{idx:03d}] " + " | ".join(row) + "\n")
+        for dk in (decks or []):
+            if dk.role == "starting_deck" and dk.slides:
+                buf.append(f"\n## [STARTING_DECK] {dk.rel_path}\n")
+                for sl in dk.slides:
+                    line_idx = 1
+                    if sl.title:
+                        buf.append(f"[D{sl.slide_number:02d}:L{line_idx:03d}] {sl.title}\n")
+                        line_idx += 1
+                    for bl in sl.body_lines:
+                        buf.append(f"[D{sl.slide_number:02d}:L{line_idx:03d}] {bl}\n")
+                        line_idx += 1
+                    for trow in sl.table_rows[:12]:
+                        buf.append(f"[D{sl.slide_number:02d}:L{line_idx:03d}] " + " | ".join(trow) + "\n")
+                        line_idx += 1
         if all_numbers:
             buf.append("\n## Exact Numeric Inventory\n")
-            buf.append(", ".join(all_numbers[:120]) + "\n")
+            buf.append(", ".join(all_numbers[:140]) + "\n")
         path.write_text("".join(buf), encoding="utf-8")
 
     def _write_work_brief(
@@ -1031,6 +1195,11 @@ class IntakeOrchestrator:
             ])
         if snapshot.get("diagnostics"):
             lines.append(f"- **输入解析诊断告警**：`{'; '.join(snapshot['diagnostics'])}`（须诚实写入 `uncertainties`/`exceptions`）")
+        if snapshot.get("font_warnings"):
+            lines.append(f"- **容器字体覆盖提示**：`{'; '.join(snapshot['font_warnings'])}`（须在导出核验与报告中诚实标注）")
+        lines.append(
+            "- **视觉密度与对比度硬闸门**：**所有页面（含结论页与总结页）严格控制 `<= 4` 条精炼要点（单页加权词数 `<= 95`）**，严禁单页堆砌 6–8 条要点，单页有效元素面积占比 `<= 0.72`、主张式完整标题、零半词截断，正文/表头/图表标签 WCAG 2.1 对比度恒 `>= 4.5:1`。"
+        )
 
         lines.append("\n## 2. 已解析材料与完整 CSV 数值表")
         for d in documents:
@@ -1108,7 +1277,7 @@ class IntakeOrchestrator:
                 ),
                 "```",
                 "",
-                "> **下一步行动**：请立即写出 `/app/work/slide_plan.json`（及 `/app/output/evidence-and-diff-report.md`），随后一次调用 `python3 -B /skills/weekly-skill/scripts/deck_edit_cli.py finalize --input /input --work /app/work --out /app/output --autofix` 即可完成成稿、碰撞/对比度修复、渲染与终审！",
+                "> **下一步行动**：请立即写出 `/app/work/slide_plan.json`（每页含结论/总结页均严守 `<= 4` 条精炼要点、`<= 95` 加权词），随后直接调用 `python3 -B /skills/weekly-skill/scripts/deck_edit_cli.py finalize --input /input --work /app/work --out /app/output --autofix` 一步完成成稿、碰撞/视觉密度/对比度修复、渲染预览、与终版页数/SHA 严格对齐的 `evidence-and-diff-report.md` 及终审！",
             ]
         )
         path.write_text("\n".join(lines) + "\n", encoding="utf-8")

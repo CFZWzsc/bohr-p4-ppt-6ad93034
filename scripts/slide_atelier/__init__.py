@@ -35,6 +35,12 @@ EMU_PER_PT = 12700
 MIN_FONT_PT = 13.0
 RESULT_SOFT_CAP_BYTES = 18000
 RESULT_HARD_CAP_BYTES = 21500
+MAX_BULLETS_PER_SLIDE = 5
+MAX_RECAP_BULLETS = 8
+MAX_WORDS_PER_SLIDE = 150
+MAX_SLIDE_AREA_OCCUPANCY = 0.72
+MIN_WCAG_BODY_CONTRAST = 4.5
+MIN_WCAG_LARGE_CONTRAST = 3.0
 
 CANONICAL_ROLES = (
     "title_hook",
@@ -224,6 +230,8 @@ class SlideSpec:
     edit_rationale: str = ""
     target_font_pt: float = 16.0
     title_font_pt: float = 24.0
+    kind: str = ""
+    requested_visual_mode: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -245,6 +253,8 @@ class SlideSpec:
             "edit_rationale": self.edit_rationale,
             "target_font_pt": self.target_font_pt,
             "title_font_pt": self.title_font_pt,
+            "kind": self.kind,
+            "requested_visual_mode": self.requested_visual_mode,
         }
 
 
@@ -340,16 +350,24 @@ def resolve_output_filenames(snapshot: dict[str, Any]) -> dict[str, str]:
     ckeys = set(contract.keys())
     blob = f"{snapshot.get('task_md_text', '')}\n{json.dumps(case_obj, ensure_ascii=False)}"
 
-    diff_name = "version-diff.json" if ("version_diff" in ckeys or "version-diff.json" in blob) else "deck_diff.json"
+    if "edit_log" in ckeys or "edit-log.json" in blob:
+        diff_name = "edit-log.json"
+    elif "version_diff" in ckeys or "version-diff.json" in blob:
+        diff_name = "version-diff.json"
+    else:
+        diff_name = "deck_diff.json"
+
     if "evidence_links" in ckeys or "evidence-links.json" in blob:
         ev_name = "evidence-links.json"
-    elif "slide-evidence-map.json" in blob:
+    elif "slide_evidence_map" in ckeys or "slide-evidence-map.json" in blob:
         ev_name = "slide-evidence-map.json"
     else:
         ev_name = "evidence-map.json"
 
     if "export_verification" in ckeys or "export-verification.json" in blob:
         audit_name = "export-verification.json"
+    elif "slide_export_checks" in ckeys or "slide-export-checks.json" in blob:
+        audit_name = "slide-export-checks.json"
     elif "export-audit.json" in blob:
         audit_name = "export-audit.json"
     else:
@@ -364,6 +382,27 @@ def resolve_output_filenames(snapshot: dict[str, Any]) -> dict[str, str]:
         "audit": audit_name,
         "report": "evidence-and-diff-report.md",
     }
+
+
+def weighted_word_count(text: str) -> int:
+    """Compute cross-lingual reading load (1.0 per Latin/numeric word, 0.65 per CJK ideograph)."""
+    if not text:
+        return 0
+    en_words = re.findall(r"[A-Za-z0-9]+(?:[./_-][A-Za-z0-9]+)*", text)
+    cjk_chars = re.findall(r"[\u4e00-\u9fff]", text)
+    return int(round(len(en_words) + 0.65 * len(cjk_chars)))
+
+
+def has_mid_word_truncation(text: str) -> bool:
+    """Detect abrupt trailing ellipsis clipping or unbalanced dangling bracket truncation."""
+    s = (text or "").strip()
+    if not s:
+        return False
+    if re.search(r"[A-Za-z0-9\u4e00-\u9fff](?:\.\.\.|…)\s*$", s):
+        return True
+    if re.search(r"[\(\[（【][^\)\]）】]*$", s):
+        return True
+    return False
 
 
 def compact_stdout(payload: dict[str, Any], limit_bytes: int = 1900) -> str:

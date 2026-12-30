@@ -414,15 +414,17 @@ class EvidenceNumericAuditor:
         autofix: bool = True,
     ) -> dict[str, Any]:
         ledger_path = work_dir / "evidence_ledger.txt"
-        ledger_text = ledger_path.read_text(encoding="utf-8", errors="replace") if ledger_path.is_file() else ""
+        ledger_text = ledger_path.read_text(encoding="utf-8", errors="replace")[:180000] if ledger_path.is_file() else ""
         ledger_by_loc: dict[str, str] = {}
         ledger_lines: list[str] = []
         pat = re.compile(r"^\[([A-Z0-9]+:[A-Z0-9]+)\]\s*(.+)$")
         for ln in ledger_text.splitlines():
             m = pat.match(ln.strip())
             if m:
-                ledger_by_loc[m.group(1)] = m.group(2).strip()
-                ledger_lines.append(m.group(2).strip())
+                val = m.group(2).strip()[:400]
+                ledger_by_loc[m.group(1)] = val
+                if len(ledger_lines) < 260:
+                    ledger_lines.append(val)
 
         ev_path = out_dir / evidence_filename
         ev_data, _ = read_json_safe(ev_path)
@@ -433,8 +435,14 @@ class EvidenceNumericAuditor:
         verified_quotes = 0
         repaired_quotes = 0
         unverified_quotes: list[dict[str, Any]] = []
+        visual_policy_violations: list[str] = []
 
         for s_item in ev_slides:
+            req_vm = str(s_item.get("requested_visual_mode") or s_item.get("visual_mode") or "")
+            if req_vm == "redraw_from_data" and not (s_item.get("chart_placed") or s_item.get("table_placed")):
+                visual_policy_violations.append(
+                    f"slide_{s_item.get('slide_number')}:redraw_from_data_without_tabular_source"
+                )
             for prov in s_item.get("provenance") or []:
                 quote = str(prov.get("quote") or "").strip()
                 loc = str(prov.get("locator") or "").strip()
@@ -544,6 +552,8 @@ class EvidenceNumericAuditor:
                 for t in (snapshot.get("tables") or [])
                 if not t.get("has_error_bars", False)
             ],
+            "visual_policy_violations": visual_policy_violations[:8],
+            "visual_policy_ok": len(visual_policy_violations) == 0,
         }
 
 
@@ -693,10 +703,8 @@ class ContractBinder:
             "native_charts": int(m.get("native_charts", 0)),
             "embedded_images": int(m.get("embedded_images", 0)),
         }
-        if not is_path_contract:
-            template_application_val["master_hashes"] = delivered_prof.master_hashes if delivered_prof else {}
-            template_application_val["theme_colors"] = delivered_prof.theme_colors if delivered_prof else {}
-            template_application_val["theme_fonts"] = delivered_prof.theme_fonts if delivered_prof else {}
+        if not is_path_contract and delivered_prof and delivered_prof.theme_fonts:
+            template_application_val["theme_fonts"] = delivered_prof.theme_fonts
 
         missing_eb = list(evidence_audit.get("csv_missing_error_bars") or [])
         eb_disclosure = (
@@ -757,7 +765,7 @@ class ContractBinder:
                     {
                         "source_id": p.get("source_id", "S1"),
                         "locator": p.get("locator", ""),
-                        "quote": p.get("quote", ""),
+                        "quote": str(p.get("quote", ""))[:160],
                     }
                     for p in (s.get("provenance") or [])[:2]
                 ],
@@ -798,21 +806,29 @@ class ContractBinder:
         }
         if not is_path_contract:
             render_version_val["rollback_steps"] = diff_obj.get("rollback_steps", [])
-            render_version_val["change_log"] = diff_obj.get("change_log", [])
 
-        fonts_installed = self._probe_installed_fonts()
-        compliance_val = {
+        fonts_installed = list(snapshot.get("installed_fonts") or [])[:8] or self._probe_installed_fonts()
+        font_warnings = list(snapshot.get("font_warnings") or [])
+        compliance_val: dict[str, Any] = {
             "ooxml_ok": ooxml_audit.get("ok", False),
+            "visual_density_ok": bool(m.get("visual_density_ok", True)),
+            "max_slide_area_occupancy": float(m.get("max_slide_area_occupancy", 0.0)),
+            "min_wcag_contrast_ratio": float(m.get("min_wcag_contrast_ratio", 21.0)),
             "ph_bound_shapes": ph_bound,
             "bare_txbox": int(m.get("bare_txbox", 0)),
             "aabb_overlaps": int(m.get("aabb_overlaps", 0)),
             "text_overflows": int(m.get("text_overflows", 0)),
             "wcag_violations": int(m.get("wcag_violations", 0)),
+            "table_contrast_violations": int(m.get("table_contrast_violations", 0)),
+            "chart_contrast_violations": int(m.get("chart_contrast_violations", 0)),
+            "truncation_violations": int(m.get("truncation_violations", 0)),
+            "missing_media": int(m.get("missing_media", 0)),
             "blank_slides": int(m.get("blank_slides", 0)),
             "dup_notes": int(m.get("dup_notes", 0)),
             "native_tables": int(m.get("native_tables", 0)),
             "native_charts": int(m.get("native_charts", 0)),
             "untouched_drift": int(m.get("untouched_drift", 0)),
+            "visual_policy_ok": bool(evidence_audit.get("visual_policy_ok", True)),
             "quote_verification_rate": evidence_audit.get("quote_verification_rate", 1.0),
             "numeric_conservation_rate": evidence_audit.get("numeric_conservation_rate", 1.0),
             "chart_unit_homogeneity_policy": chart_policies,
@@ -822,8 +838,8 @@ class ContractBinder:
             "fonts_installed": fonts_installed,
             "audit_file": fnames["audit"],
         }
-        if not is_path_contract:
-            compliance_val["metrics"] = m
+        if font_warnings:
+            compliance_val["font_warnings"] = font_warnings
 
         content_map_val = [
             {
@@ -846,8 +862,26 @@ class ContractBinder:
                     exceptions_val.append(msg)
 
         uncertainties_val = list(exceptions_val)
+        for fw in font_warnings:
+            if fw not in uncertainties_val:
+                uncertainties_val.append(fw)
         if eb_disclosure and eb_disclosure not in uncertainties_val:
             uncertainties_val.append(eb_disclosure)
+
+        manual_confirmation_val = {
+            "status": "pending_human_review",
+            "confirmed_by": None,
+            "confirmed_at": None,
+        }
+        deliverables_val = {
+            "deck_pptx": fnames["deck"],
+            "deck_pdf": render_meta.get("pdf_path") or None,
+            "previews": render_meta.get("preview_files", []),
+            "speaker_notes": fnames["notes"],
+            "version_diff": fnames["diff"],
+            "evidence_links": fnames["evidence"],
+            "export_verification": fnames["audit"],
+        }
 
         out: dict[str, Any] = {"case_id": case_id, "status": status}
 
@@ -892,6 +926,9 @@ class ContractBinder:
                         diff_obj=diff_obj,
                         snapshot=snapshot,
                         template_application=template_application_val,
+                        manual_confirmation=manual_confirmation_val,
+                        deliverables=deliverables_val,
+                        status_val=status,
                     )
 
         if is_path_contract:
@@ -935,7 +972,6 @@ class ContractBinder:
                 ("render_and_version_log", render_version_val),
                 ("template_application", template_application_val),
                 ("exact_numbers_preserved", exact_numbers_val),
-                ("chart_unit_homogeneity_policy", chart_policies),
                 ("slide_outline", slide_outline_val),
                 ("page_evidence_map", page_evidence_val),
                 ("zero_drift_slides", zero_drift_slides),
@@ -955,7 +991,7 @@ class ContractBinder:
             return fnames["deck"]
         if any(t in kl for t in ("note", "script", "speaker")):
             return fnames["notes"]
-        if any(t in kl for t in ("diff", "version", "change")):
+        if any(t in kl for t in ("diff", "version", "change", "edit_log", "edit-log")):
             return fnames["diff"]
         if any(t in kl for t in ("evidence", "provenance", "citation", "link")):
             return fnames["evidence"]
@@ -986,22 +1022,31 @@ class ContractBinder:
         diff_obj: dict[str, Any],
         snapshot: dict[str, Any],
         template_application: dict[str, Any],
+        manual_confirmation: dict[str, Any] | None = None,
+        deliverables: dict[str, Any] | None = None,
+        status_val: str = "answered",
     ) -> Any:
         kl = key.lower()
+        if "manual_confirm" in kl or "human_review" in kl:
+            return manual_confirmation or {"status": "pending_human_review", "confirmed_by": None, "confirmed_at": None}
+        if "deliverable" in kl:
+            return deliverables or {}
+        if kl == "case_status":
+            return "complete" if status_val in {"answered", "success", "completed", "ok"} else status_val
         if any(t in kl for t in ("template", "master", "theme")):
             return template_application
         if any(t in kl for t in ("outline", "slide_plan", "slides", "structure")):
             return slide_outline
         if any(t in kl for t in ("editable", "pptx", "deck_source", "source_file")):
             return editable_source
+        if any(t in kl for t in ("export_check", "slide_export_check", "compliance", "audit", "check", "qa", "verification")):
+            return compliance
         if any(t in kl for t in ("export", "render_artifact", "preview")):
             return export_artifact
         if any(t in kl for t in ("evidence", "provenance", "quote", "citation")):
             return page_evidence
-        if any(t in kl for t in ("version", "diff", "change_log", "change_record", "render_and_version")):
+        if any(t in kl for t in ("version", "diff", "edit_log", "change_log", "change_record", "render_and_version")):
             return render_version
-        if any(t in kl for t in ("compliance", "audit", "check", "qa", "verification")):
-            return compliance
         if any(t in kl for t in ("content_map", "mapping", "trace")):
             return content_map
         if any(t in kl for t in ("exception", "uncertaint", "limit", "warning", "issue")):
@@ -1125,14 +1170,28 @@ class VerificationExporter:
             if isinstance(s.get("chart_payload"), dict) and (s.get("chart_payload") or {}).get("homogeneity_policy")
         ]
 
+        office_avail = bool(render_meta.get("office_renderer_available"))
         audit_bundle = strip_host_paths(
             {
-                "schema": "slide_atelier_audit_v1",
+                "schema": "slide_atelier_audit_v2",
                 "case_id": snapshot.get("case_id", ""),
                 "ooxml_audit": ooxml_audit,
                 "evidence_and_numeric_audit": ev_audit,
                 "chart_unit_homogeneity_policy": chart_policies,
                 "preview_render": render_meta,
+                "pdf_export": {
+                    "status": "exported" if office_avail else "unavailable_in_runtime",
+                    "file": render_meta.get("pdf_path") or "deck.pdf",
+                    "pages": render_meta.get("rendered_count", 0),
+                    "count_match": render_meta.get("rendered_count", 0) == render_meta.get("expected_slides", 0),
+                    "fallback_renderer": None if office_avail else render_meta.get("renderer_backend", ""),
+                },
+                "font_warnings": list(snapshot.get("font_warnings") or []),
+                "manual_confirmation": {
+                    "status": "pending_human_review",
+                    "confirmed_by": None,
+                    "confirmed_at": None,
+                },
                 "diff_summary": {
                     "mode": diff_obj.get("mode"),
                     "diff_file": fnames["diff"],
@@ -1162,8 +1221,8 @@ class VerificationExporter:
         contract = snapshot.get("case", {}).get("output_contract")
         req_keys = list(contract.keys()) if isinstance(contract, dict) else list(raw_result.keys())
         is_path_contract = (snapshot.get("intent") or {}).get("contract_profile", {}).get("style") == "path_object"
-        soft_cap = 7000 if is_path_contract else RESULT_SOFT_CAP_BYTES
-        hard_cap = 7350 if is_path_contract else RESULT_HARD_CAP_BYTES
+        soft_cap = 7000 if is_path_contract else 13500
+        hard_cap = 7350 if is_path_contract else 14000
         compacted, _ = JsonBudgetCompactor.compact(raw_result, req_keys, soft_cap=soft_cap, hard_cap=hard_cap)
         indent_bytes = len((json.dumps(compacted, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
         actual_bytes = write_json_utf8(out_dir / "result.json", compacted, compact=(indent_bytes > soft_cap))
@@ -1182,6 +1241,9 @@ class VerificationExporter:
             "dup_notes": m.get("dup_notes", 0),
             "native_tables": m.get("native_tables", 0),
             "native_charts": m.get("native_charts", 0),
+            "visual_density_ok": bool(m.get("visual_density_ok", True)),
+            "max_slide_area_occupancy": float(m.get("max_slide_area_occupancy", 0.0)),
+            "min_wcag_contrast_ratio": float(m.get("min_wcag_contrast_ratio", 21.0)),
             "quote_rate": ev_audit.get("quote_verification_rate", 1.0),
             "numeric_rate": ev_audit.get("numeric_conservation_rate", 1.0),
             "renderer": render_meta.get("renderer_backend", ""),
@@ -1223,7 +1285,8 @@ class VerificationExporter:
         audit_section = [
             "",
             "## 自动化复核、模板继承与渲染核验摘要（SlideAtelier Verify）",
-            f"- **OOXML 与版式核验**：slides={m.get('slide_count', 0)}, blank_slides={m.get('blank_slides', 0)}, bare_txbox={m.get('bare_txbox', 0)}, ph_binding_ratio={ph_ratio}, screen4x3_conflict={m.get('screen4x3_conflict', 0)}, footer_oob={m.get('footer_oob', 0)}, aabb_overlaps={m.get('aabb_overlaps', 0)}, text_overflows={m.get('text_overflows', 0)}, wcag_violations={m.get('wcag_violations', 0)}, dup_notes={m.get('dup_notes', 0)}, native_tables={m.get('native_tables', 0)}, native_charts={m.get('native_charts', 0)}, untouched_drift={m.get('untouched_drift', 0)}",
+            f"- **OOXML 与版式核验**：slides={m.get('slide_count', 0)}, blank_slides={m.get('blank_slides', 0)}, bare_txbox={m.get('bare_txbox', 0)}, ph_binding_ratio={ph_ratio}, screen4x3_conflict={m.get('screen4x3_conflict', 0)}, footer_oob={m.get('footer_oob', 0)}, aabb_overlaps={m.get('aabb_overlaps', 0)}, text_overflows={m.get('text_overflows', 0)}, wcag_violations={m.get('wcag_violations', 0)} (table={m.get('table_contrast_violations', 0)}, chart={m.get('chart_contrast_violations', 0)}, min_contrast={m.get('min_wcag_contrast_ratio', 21.0)}:1), dup_notes={m.get('dup_notes', 0)}, native_tables={m.get('native_tables', 0)}, native_charts={m.get('native_charts', 0)}, untouched_drift={m.get('untouched_drift', 0)}",
+            f"- **视觉密度与可读性闸门**：visual_density_ok=`{m.get('visual_density_ok', True)}`, max_slide_area_occupancy=`{m.get('max_slide_area_occupancy', 0.0)}`, max_bullets=`{m.get('max_bullets_on_slide', 0)}`, max_words=`{m.get('max_words_on_slide', 0)}`, truncation_violations=`{m.get('truncation_violations', 0)}`, missing_media=`{m.get('missing_media', 0)}`",
             f"- **引文与数值守恒**：quote_verification={ev_audit.get('verified_quotes', 0)}/{ev_audit.get('total_quotes', 0)} ({ev_audit.get('quote_verification_rate', 1.0)}), numeric_conservation={ev_audit.get('matched_numeric_count', 0)}/{ev_audit.get('deck_numeric_count', 0)} ({ev_audit.get('numeric_conservation_rate', 1.0)})",
             chart_pol_line,
             eb_line,
@@ -1232,15 +1295,56 @@ class VerificationExporter:
             f"- **版本差分与回退**：mode=`{diff_obj.get('mode')}`, master_sha256_preserved=`{diff_obj.get('master_hashes_unchanged', True)}`, v0_sha=`{diff_obj.get('v0_sha256') or 'none'}`, v1_sha=`{diff_obj.get('v1_sha256') or ''}`, untouched_preserved=`{diff_obj.get('untouched_slides_preserved', True)}`, rollback=`{diff_obj.get('rollback_hint', '')}`",
             "",
         ]
+        bp_slides = blueprint.get("slides") or []
+        actual_slides = int(m.get("slide_count", 0)) or len(bp_slides)
+        planned_slides = int(blueprint.get("planned_slide_count") or actual_slides)
+        v1_sha = str(diff_obj.get("v1_sha256") or "")
+
+        verified_header = [
+            "<!-- SLIDE_ATELIER_VERIFIED_HEADER_START -->",
+            f"> **Final Verified Slide Count & Slide Map（终版实测对齐）**：`final_slides={actual_slides}`"
+            + (f"（由初始蓝图 {planned_slides} 页经无损对称分页后定稿）" if actual_slides != planned_slides else "（与规划页数一致）")
+            + f" | `deck.pptx` SHA-256=`{v1_sha}` | `visual_density_ok={m.get('visual_density_ok', True)}` | `min_wcag_contrast_ratio={m.get('min_wcag_contrast_ratio', 21.0)}:1`",
+            "",
+            "| 终版页码 | 叙事角色 | 动作 | 终版完整标题 |",
+            "|---|---|---|---|",
+            *[
+                f"| {sp.get('slide_number')} | `{sp.get('role')}` | `{sp.get('action')}` | {sp.get('title')} |"
+                for sp in bp_slides
+            ],
+            "<!-- SLIDE_ATELIER_VERIFIED_HEADER_END -->",
+            "",
+        ]
+
         if report_path.is_file() and len(report_path.read_text(encoding="utf-8", errors="replace").strip()) > 120:
             cur = report_path.read_text(encoding="utf-8", errors="replace")
-            if "## 自动化复核与渲染核验摘要" not in cur:
-                report_path.write_text(cur.rstrip() + "\n" + "\n".join(audit_section), encoding="utf-8")
+            # Strip any prior reconciled header or stale automated verify footer before writing synced version
+            cur = re.sub(
+                r"<!-- SLIDE_ATELIER_VERIFIED_HEADER_START -->.*?<!-- SLIDE_ATELIER_VERIFIED_HEADER_END -->\s*",
+                "",
+                cur,
+                flags=re.DOTALL,
+            )
+            cur = re.sub(
+                r"\n## 自动化复核[、与][^\n]*\n.*",
+                "",
+                cur,
+                flags=re.DOTALL,
+            ).rstrip()
+            mentioned_counts = [int(x) for x in re.findall(r"(?:生成|共|包含|交付|合计|total|final)\s*(\d{1,2})\s*(?:页|张|slides?)", cur, re.I)]
+            needs_header = (
+                actual_slides != planned_slides
+                or any(cnt != actual_slides for cnt in mentioned_counts)
+                or (bool(v1_sha) and v1_sha not in cur)
+            )
+            prefix = ("\n".join(verified_header) + "\n") if needs_header else ""
+            report_path.write_text(prefix + cur + "\n" + "\n".join(audit_section), encoding="utf-8")
             return
 
         lines = [
             f"# 学术演示稿证据映射与迭代复核报告 — {snapshot.get('case_id', '')}",
             "",
+            f"- **终版交付页数**：`final_slides={actual_slides}` | `deck.pptx` SHA-256：`{v1_sha}`",
             f"- **汇报摘要**：{blueprint.get('summary', '')}",
             f"- **运行模式 / 受众**：`{diff_obj.get('mode')}` / {blueprint.get('audience', '')}",
             "",
@@ -1249,7 +1353,7 @@ class VerificationExporter:
             "| 页码 | 叙事角色 | 动作 | 主张标题 | 图表策略 | 证据定位 |",
             "|---|---|---|---|---|---|",
         ]
-        for sp in blueprint.get("slides") or []:
+        for sp in bp_slides:
             locs = ", ".join(p.get("locator", "") for p in (sp.get("provenance") or [])[:2]) or "-"
             lines.append(
                 f"| {sp.get('slide_number')} | `{sp.get('role')}` | `{sp.get('action')}` | {sp.get('title')} | `{sp.get('visual_mode')}` ({sp.get('exhibit_kind')}) | `{locs}` |"
