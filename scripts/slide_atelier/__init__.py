@@ -34,13 +34,40 @@ EMU_PER_IN = 914400
 EMU_PER_PT = 12700
 MIN_FONT_PT = 13.0
 RESULT_SOFT_CAP_BYTES = 18000
-RESULT_HARD_CAP_BYTES = 21500
+RESULT_HARD_CAP_BYTES = 18500
+BRIEF_MAX_BYTES = 7500
+CHUNK_MAX_BYTES = 6000
+LLM_WRITE_CAP_BYTES = 11500
+PART_WRITE_CAP_BYTES = 8500
+MIN_DELIVERABLE_SLIDES = 6
 MAX_BULLETS_PER_SLIDE = 5
 MAX_RECAP_BULLETS = 8
 MAX_WORDS_PER_SLIDE = 150
 MAX_SLIDE_AREA_OCCUPANCY = 0.72
 MIN_WCAG_BODY_CONTRAST = 4.5
 MIN_WCAG_LARGE_CONTRAST = 3.0
+
+# Package-unique /app/work/* intermediate artifact names (zero cross-variant side-channel overlap)
+WORK_MASTER_SPEC = "p6ad_master_spec.json"
+WORK_BRIEF = "p6ad_brief.md"
+WORK_CHUNK_PREFIX = "p6ad_chunk_"
+WORK_EVIDENCE_INDEX = "p6ad_evidence_index.txt"
+WORK_OCR_LAYER = "p6ad_ocr_layer.txt"
+WORK_EXTRACTED_FIGS = "p6ad_extracted_figs"
+WORK_EDIT_PLAN = "p6ad_edit_plan.json"
+WORK_PLAN_PART1 = "p6ad_plan_part1.json"
+WORK_PLAN_PART2 = "p6ad_plan_part2.json"
+WORK_SPEAKER_NOTES = "p6ad_speaker_notes.md"
+WORK_RUN_STATE = "p6ad_run_state.json"
+WORK_BASE_PLAN = "p6ad_base_plan.json"
+
+FORBIDDEN_RESIDUE_TOKENS = (
+    "【待精译锚点】",
+    "baseline_scaffold",
+    "No defect-driven entries",
+    '"c11_state":"fallback"',
+    '"c11_state": "fallback"',
+)
 
 CANONICAL_ROLES = (
     "title_hook",
@@ -181,7 +208,7 @@ class SlideSnapshot:
 
 @dataclass(slots=True)
 class TablePayload:
-    """Exact verbatim table data bound from CSV/TSV/JSON or slide_plan."""
+    """Exact verbatim table data bound from CSV/TSV/JSON or p6ad_edit_plan.json."""
 
     headers: list[str]
     rows: list[list[str]]
@@ -227,7 +254,10 @@ class SlideSpec:
     image_path: str = ""
     speaker_notes: str = ""
     provenance: list[dict[str, str]] = field(default_factory=list)
+    table_citations: list[dict[str, str]] = field(default_factory=list)
     edit_rationale: str = ""
+    before_text: str = ""
+    after_text: str = ""
     target_font_pt: float = 16.0
     title_font_pt: float = 24.0
     kind: str = ""
@@ -250,7 +280,10 @@ class SlideSpec:
             "image_path": self.image_path,
             "speaker_notes": self.speaker_notes,
             "provenance": self.provenance,
+            "table_citations": self.table_citations,
             "edit_rationale": self.edit_rationale,
+            "before_text": self.before_text,
+            "after_text": self.after_text,
             "target_font_pt": self.target_font_pt,
             "title_font_pt": self.title_font_pt,
             "kind": self.kind,
@@ -405,6 +438,79 @@ def has_mid_word_truncation(text: str) -> bool:
     return False
 
 
+def resolve_input_topology(
+    input_arg: str | Path,
+    case_arg: str | Path | None = None,
+    cwd: Path | None = None,
+) -> tuple[Path, Path | None, str]:
+    """Auto-discover input directory and case JSON across all 4 Harbor/Wenyon topologies.
+
+    Topologies supported:
+      1. Standard Harbor `/input/case.json`
+      2. Alternate Harbor `/input/input.json`
+      3. Wenyon `environment/cases/C01/input.json` (and raw material dir without case.json)
+      4. Explicit `--case` / `--input` CLI file or directory path
+    """
+    base_cwd = Path(cwd) if cwd is not None else Path.cwd()
+
+    # Topology 4: explicit --case file or directory
+    if case_arg is not None and str(case_arg).strip():
+        cp = Path(case_arg)
+        if cp.is_file():
+            return cp.parent, cp, "explicit_case_file"
+        if cp.is_dir():
+            for cname in ("case.json", "input.json"):
+                if (cp / cname).is_file():
+                    return cp, cp / cname, f"explicit_case_dir:{cname}"
+            return cp, None, "explicit_case_dir:no_json"
+        return cp.parent if cp.suffix.lower() == ".json" else cp, (cp if cp.suffix.lower() == ".json" else None), "explicit_case_missing"
+
+    raw_str = str(input_arg or "/input").strip().replace("\\", "/")
+    inp = Path(raw_str)
+
+    # Explicit file passed via --input
+    if inp.is_file():
+        return inp.parent, inp, "explicit_input_file"
+
+    # Existing directory: check Topology 1 (/input/case.json), Topology 2 (/input/input.json),
+    # nested Wenyon environment/cases/C01/input.json, or raw materials without case.json
+    if inp.is_dir():
+        if (inp / "case.json").is_file():
+            return inp, inp / "case.json", "standard_case_json"
+        if (inp / "input.json").is_file():
+            return inp, inp / "input.json", "standard_input_json"
+        # Check nested Wenyon layout inside provided root directory
+        for sub_rel in ("environment/cases/C01/input.json", "environment/cases/C01/case.json", "cases/C01/input.json"):
+            cand = inp / sub_rel
+            if cand.is_file():
+                return cand.parent, cand, f"wenyon_nested:{sub_rel}"
+        env_cases = inp / "environment" / "cases"
+        if env_cases.is_dir():
+            for pat in ("*/input.json", "*/case.json"):
+                found = sorted(p for p in env_cases.glob(pat) if p.is_file())
+                if found:
+                    return found[0].parent, found[0], "wenyon_nested_glob"
+        # Raw material directory without case.json (e.g., task.md / original.png / *.md / *.csv / *.pptx)
+        has_any_file = any(p.is_file() for p in inp.rglob("*"))
+        if has_any_file or raw_str not in {"/input", "input", "./input"}:
+            return inp, None, "raw_input_dir"
+
+    # Topology 3: default /input absent or empty -> probe Wenyon environment/cases/C01/input.json under CWD
+    if raw_str in {"/input", "input", "./input"}:
+        for rel in ("environment/cases/C01/input.json", "environment/cases/C01/case.json"):
+            cand = base_cwd / rel
+            if cand.is_file():
+                return cand.parent, cand, f"wenyon_cwd:{rel}"
+        env_cases = base_cwd / "environment" / "cases"
+        if env_cases.is_dir():
+            for pat in ("*/input.json", "*/case.json"):
+                found = sorted(p for p in env_cases.glob(pat) if p.is_file())
+                if found:
+                    return found[0].parent, found[0], "wenyon_cwd_glob"
+
+    return inp, None, ("raw_input_dir" if inp.is_dir() else "input_missing")
+
+
 def compact_stdout(payload: dict[str, Any], limit_bytes: int = 1900) -> str:
     """Serialize concise JSON guaranteed to fit within <= 2 KB CLI stdout cap."""
     safe = strip_host_paths(payload)
@@ -414,7 +520,12 @@ def compact_stdout(payload: dict[str, Any], limit_bytes: int = 1900) -> str:
     trimmed = {
         k: v
         for k, v in safe.items()
-        if k in {"ok", "command", "mode", "status", "stop_recommended", "slides", "result_bytes", "warnings", "errors"}
+        if k in {
+            "ok", "command", "mode", "status", "baseline_complete", "stop_recommended", "next_action",
+            "slides", "target_slides", "locked_slides", "findings_count", "native_tables", "native_charts",
+            "v1_sha256", "brief", "brief_bytes", "chunks", "finalize_cmd",
+            "result_bytes", "warnings", "errors",
+        }
     }
     text = json.dumps(trimmed, ensure_ascii=False, separators=(",", ":"))
     if len(text.encode("utf-8")) <= limit_bytes:
@@ -424,5 +535,82 @@ def compact_stdout(payload: dict[str, Any], limit_bytes: int = 1900) -> str:
         "command": str(safe.get("command", "")),
         "status": str(safe.get("status", "")),
         "stop_recommended": bool(safe.get("stop_recommended", False)),
+        "next_action": str(safe.get("next_action", "")),
     }
     return json.dumps(minimal, ensure_ascii=False, separators=(",", ":"))
+
+
+def find_forbidden_residues(text: str) -> list[str]:
+    """Scan output text for banned Wave-4 D0006 residue tokens or host path leaks."""
+    hits: list[str] = []
+    for tok in FORBIDDEN_RESIDUE_TOKENS:
+        if tok in text:
+            hits.append(tok)
+    if _HOST_PATH_RE.search(text):
+        hits.append("host_path_leak")
+    return hits
+
+
+_SERIES_UNIT_SUFFIXES: tuple[tuple[str, str], ...] = (
+    ("_umol_g_h", "μmol/(g·h)"),
+    ("_umol_g_1_h_1", "μmol/(g·h)"),
+    ("_mmol_g_h", "mmol/(g·h)"),
+    ("_mw_cm2", "mW/cm²"),
+    ("_ms_cm", "mS/cm"),
+    ("_mah_g", "mAh/g"),
+    ("_wh_kg", "Wh/kg"),
+    ("_pct", "%"),
+    ("_mw", "mW"),
+    ("_ms", "ms"),
+    ("_ev", "eV"),
+    ("_s", "s"),
+    ("_h", "h"),
+    ("_k", "K"),
+    ("_c", "°C"),
+)
+
+
+def humanize_series_label(raw_name: str, is_zh: bool = False) -> str:
+    """Convert raw snake_case CSV column headers (e.g. CH4_selectivity_pct) into clean publication legend labels."""
+    text = str(raw_name or "").strip()
+    if not text or "_" not in text:
+        return text
+    low = text.lower()
+    if low == "ch4_rate_umol_g_h":
+        return "CH4 产率 (μmol/(g·h))" if is_zh else "CH4 Rate (μmol/(g·h))"
+    if low == "co_rate_umol_g_h":
+        return "CO 产率 (μmol/(g·h))" if is_zh else "CO Rate (μmol/(g·h))"
+    if low == "h2_rate_umol_g_h":
+        return "H2 产率 (μmol/(g·h))" if is_zh else "H2 Rate (μmol/(g·h))"
+    if low == "ch4_selectivity_pct":
+        return "CH4 选择性 (%)" if is_zh else "CH4 Selectivity (%)"
+    if low == "power_mw":
+        return "节点功耗 (mW)" if is_zh else "Power (mW)"
+    if low == "picking_rmse_s":
+        return "拾取 RMSE (s)" if is_zh else "Picking RMSE (s)"
+    if low == "events_n":
+        return "样本事件数 (n)" if is_zh else "Events (n)"
+
+    unit = ""
+    stem = text
+    for suf, udisp in _SERIES_UNIT_SUFFIXES:
+        if low.endswith(suf) and len(text) > len(suf):
+            unit = udisp
+            stem = text[: -len(suf)]
+            break
+    tokens = [t for t in stem.split("_") if t]
+    pretty_tokens: list[str] = []
+    for tok in tokens:
+        tl = tok.lower()
+        if is_zh and tl == "selectivity":
+            pretty_tokens.append("选择性")
+        elif is_zh and tl == "rate":
+            pretty_tokens.append("产率")
+        elif is_zh and tl == "power":
+            pretty_tokens.append("功耗")
+        elif re.fullmatch(r"[A-Z0-9]+", tok) or re.match(r"^[A-Z][a-z]?\d", tok):
+            pretty_tokens.append(tok)
+        else:
+            pretty_tokens.append(tok.capitalize())
+    label = " ".join(pretty_tokens) if pretty_tokens else text.replace("_", " ")
+    return f"{label} ({unit})" if unit else label

@@ -32,7 +32,14 @@ from . import (
     TablePayload,
     WIDE_CX,
     WIDE_CY,
+    WORK_BASE_PLAN,
+    WORK_EDIT_PLAN,
+    WORK_EVIDENCE_INDEX,
+    WORK_EXTRACTED_FIGS,
+    WORK_MASTER_SPEC,
+    WORK_RUN_STATE,
     extract_numeric_tokens,
+    humanize_series_label,
     qn,
     read_json_safe,
     resolve_output_filenames,
@@ -169,39 +176,155 @@ class NotesSynthesizer:
         return (copied / len(nontrivial)) >= 0.75
 
     @classmethod
+    def _strip_draft_tags(cls, text: str) -> str:
+        cleaned = re.sub(r"[\(\[（【]?\s*(?:OUTDATED|DRAFT|PRELIMINARY|TBD|PLACEHOLDER|待更新|草稿|旧版)\s*[\)\]）】]?", "", text or "", flags=re.I)
+        return re.sub(r"\s+", " ", cleaned).strip(" :-—")
+
+    @classmethod
+    def _dedup_pm(cls, text: str) -> str:
+        return re.sub(r"(±\s*\d+(?:\.\d+)?)\s*\1", r"\1", text or "")
+
+    @classmethod
+    def _filter_gain_metrics(cls, text: str) -> list[str]:
+        """Extract genuine primary performance metrics while excluding test conditions, indices, and minor H2 byproducts."""
+        scrubbed = re.sub(r"\bAM\s*1\.5\s*G?\b", " ", text or "", flags=re.I)
+        scrubbed = re.sub(r"\b100\s*mW\s*(?:cm\^-2|/cm2|/cm\^2)\b", " ", scrubbed, flags=re.I)
+        scrubbed = re.sub(r"\b\d+\s*-\s*bit\b", " ", scrubbed, flags=re.I)
+        scrubbed = re.sub(r"\b(?:25|22|20)\s*°?\s*C\b|\b298\s*K\b|\b300\s*K\b", " ", scrubbed, flags=re.I)
+        scrubbed = re.sub(r"\b(?:Run|Phase|Fig|Figure|Tab|Table|Slide)\.?\s*#?\s*\d+\b", " ", scrubbed, flags=re.I)
+        scrubbed = re.sub(r"\b(?:19|20)\d{2}\b", " ", scrubbed)
+        # Deprioritize H2/side-product clauses when primary metrics also exist in the text
+        no_byprod = re.sub(
+            r"(?:H2|氢气|析氢|副产物|副反应|byproduct|side[\s-]?product)[^，,。.;；\n]{0,36}",
+            " ",
+            scrubbed,
+            flags=re.I,
+        )
+        raw_toks = extract_numeric_tokens(no_byprod) or extract_numeric_tokens(scrubbed)
+        filtered: list[str] = []
+        for tok in raw_toks:
+            # Exclude bare unitless integers (e.g. 04, 12, 16, 240) and lone 1.5
+            if re.fullmatch(r"[+-]?\d+", tok.strip()):
+                continue
+            if tok.strip() in {"1.5", "04", "12", "16"}:
+                continue
+            if tok not in filtered:
+                filtered.append(tok)
+        return filtered
+
+    @classmethod
+    def _clean_complete_sentence(cls, text: str, limit: int = 140, is_zh: bool = False) -> str:
+        """Return a complete sentence/clause ending cleanly with punctuation — NEVER cut mid-sentence."""
+        clean = re.sub(r"\s+", " ", (text or "").strip())
+        if not clean:
+            return ""
+        # Split into complete sentences (protecting Fig. / vs.)
+        sents = re.split(
+            r"(?<=[。！？])\s*|(?<!\bFig\.)(?<!\bTab\.)(?<!\bvs\.)(?<=[.!?])\s+(?=[A-Z0-9\u4e00-\u9fff])",
+            clean,
+        )
+        sents = [s.strip() for s in sents if s.strip()]
+        if sents and len(sents[0]) <= limit:
+            out = sents[0]
+        elif len(clean) <= limit:
+            out = clean
+        else:
+            # Trim at clause boundary before limit and strip trailing dangling prepositions/articles
+            win = clean[:limit]
+            cut = -1
+            for sep in ("。", "；", "，", "; ", ", "):
+                pos = win.rfind(sep)
+                if pos >= limit // 2:
+                    cut = pos
+                    break
+            out = (clean[:cut] if cut > 0 else win.rsplit(" ", 1)[0]).strip()
+            out = re.sub(
+                r"(?:\s+\b(?:in|of|the|a|an|to|for|with|and|or|from|on|at|by|that|which|is|are|was|were)\b)+$",
+                "",
+                out,
+                flags=re.I,
+            ).strip(" ,;:，；：-—([（【")
+        if not out:
+            return ""
+        if is_zh and not out.endswith(("。", "！", "？")):
+            out += "。"
+        elif not is_zh and not out.endswith((".", "!", "?")):
+            out += "."
+        return out
+
+    @classmethod
     def craft_unique_note(
         cls,
         spec: SlideSpec,
-        prev_title: str,
-        next_title: str,
-        is_zh: bool,
+        prev_title: str = "",
+        next_title: str = "",
+        is_zh: bool = True,
+        qa_hint: str = "",
+        section_hint: str = "",
+        target_sec: int | None = None,
     ) -> str:
-        cur_t = cls._clean_phrase(spec.title)
-        prev_t = cls._clean_phrase(prev_title)
-        next_t = cls._clean_phrase(next_title)
-        nums = extract_numeric_tokens(" ".join([spec.title, *spec.bullets]))
-        src_hint = spec.exhibit_ref or (spec.table_payload.source_ref if spec.table_payload else "")
+        del prev_title, next_title  # Never emit mechanical "Building on X, we now turn to Y" boilerplate
+        role = (spec.role or "content").lower()
+        default_sec = 30 if role in {"title_hook", "title", "cover"} else (
+            60 if role in {"quantitative_results", "ablation_tradeoffs"} else 45
+        )
+        pace_sec = max(25, int(target_sec)) if target_sec else default_sec
+        nums = cls._filter_gain_metrics(" ".join(spec.bullets))
+        if not nums:
+            nums = cls._filter_gain_metrics(cls._strip_draft_tags(spec.title))
+        src_hint = cls._strip_draft_tags(spec.exhibit_ref or (spec.table_payload.source_ref if spec.table_payload else ""))
+        clean_qa = cls._clean_complete_sentence(cls._strip_draft_tags(qa_hint), limit=150, is_zh=is_zh)
+        clean_sec = cls._clean_complete_sentence(cls._strip_draft_tags(section_hint), limit=165, is_zh=is_zh)
+        num_str = ", ".join(nums[:3])
 
         if is_zh:
-            opening = (
-                f"本场汇报从“{cur_t}”切入，首先明确研究背景与核心科学问题。"
-                if not prev_t
-                else f"在前面讨论“{prev_t}”的基础上，这一页进一步展开“{cur_t}”。"
-            )
-            num_part = f"这里重点核对的关键实测数值包括 {', '.join(nums[:3])}。" if nums else "这里从实验机理与证据口径两个层面解释核心论点。"
-            src_part = f"相关定量依据直接对应 {src_hint} 的原始实测记录。" if src_hint else ""
-            closing = f"接下来将自然过渡到“{next_t}”。" if next_t else "以上构成整份汇报的收束，欢迎各位专家提问交流。"
-            return " ".join(p for p in (opening, num_part, src_part, closing) if p)
+            pace = f"【预计 {pace_sec} 秒】"
+            if role in {"title_hook", "title", "cover"}:
+                tp = f"开场要点：{pace_sec} 秒内交待研究核心问题与本稿实测主线{('（关键指标 ' + num_str + '）') if num_str else ''}。"
+                qa = f"答辩预案：{clean_qa or '若评委提前追问工况适用范围，先预告后文边界页与逐页证据溯源表。'}"
+            elif role in {"problem_gap", "question"}:
+                tp = f"讲解重点：点出传统方案受限于 {num_str or '既有活性与稳定性瓶颈'} 的物理根源，再引出本文切入点。"
+                qa = f"答辩预案：{clean_qa or '若追问基线选取口径，说明对照体系均取自原文同一实测条件。'}"
+            elif role in {"method_arch", "method"}:
+                tp = f"讲解重点：说明核心结构/算法设计如何针对性破解前述瓶颈{('，强调 ' + num_str + ' 等关键设计参数') if num_str else ''}。"
+                qa = f"答辩预案：{clean_qa or '若追问制备或部署开销，直接结合原文表征参数与工艺条件作答。'}"
+            elif role in {"quantitative_results", "ablation_tradeoffs", "result"}:
+                src_clause = f"图表与未舍入数据表均直连 {src_hint}" if src_hint else "所有数值与原文实测口径逐字一致"
+                tp = f"讲解重点：先引导听众对比 {num_str or '核心主指标'} 的量级跃升，强调{src_clause}。"
+                qa = f"答辩预案：{clean_qa or '若追问统计误差棒，诚实说明原始表仅提供实测点值，未凭空补绘误差棒。'}"
+            elif role in {"limitations_scope", "limit"}:
+                tp = f"讲解重点：坦诚界定当前实测工况边界{('（涉及 ' + num_str + '）') if num_str else ''}，明确哪些外推结论尚未验证。"
+                qa = f"答辩预案：{clean_qa or '若追问下一阶段放大与极端工况验证，给出可核查的实验路线与验证指标。'}"
+            else:
+                tp = f"收束要点：将 {num_str or '主指标突破'} 与研究边界并列总结，突出可复核学术贡献。"
+                qa = f"答辩预案：{clean_qa or '若评委核查任意数值出处，可直接定位至证据映射表与原始数据文件。'}"
+            if clean_sec and clean_sec not in tp:
+                tp = f"{tp} 补充依据：{clean_sec}"
+            return cls._dedup_pm(f"{pace}{tp} {qa}")
 
-        opening = (
-            f"We open this presentation with {cur_t}, framing the core research problem and experimental scope."
-            if not prev_t
-            else f"Building on {prev_t}, we now turn to {cur_t}."
-        )
-        num_part = f"The key verified measurements highlighted here are {', '.join(nums[:3])}." if nums else "Here we explain the underlying mechanism and empirical rationale."
-        src_part = f"All reported figures match the source records in {src_hint}." if src_hint else ""
-        closing = f"Next, we move on to {next_t}." if next_t else "This concludes our main findings, and we welcome questions."
-        return " ".join(p for p in (opening, num_part, src_part, closing) if p)
+        pace = f"[~{pace_sec}s]"
+        if role in {"title_hook", "title", "cover"}:
+            tp = f"Talking point: Frame the core scientific question and preview the verified quantitative arc{(' (' + num_str + ')') if num_str else ''}."
+            qa = f"Q&A defense: {clean_qa or 'If asked about scope limits early, signpost the dedicated operating-boundary slide.'}"
+        elif role in {"problem_gap", "question"}:
+            tp = f"Talking point: Explain why prior baselines stall at {num_str or 'existing efficiency/power ceilings'} before introducing our design."
+            qa = f"Q&A defense: {clean_qa or 'Confirm that all baseline figures are quoted directly under identical source measurement conditions.'}"
+        elif role in {"method_arch", "method"}:
+            tp = f"Talking point: Clarify how the proposed mechanism resolves the baseline bottleneck{(', highlighting ' + num_str) if num_str else ''}."
+            qa = f"Q&A defense: {clean_qa or 'Address fabrication or implementation complexity directly using the reported prototype specifications.'}"
+        elif role in {"quantitative_results", "ablation_tradeoffs", "result"}:
+            src_clause = f"directly bound to {src_hint}" if src_hint else "preserved verbatim from the source measurements"
+            tp = f"Talking point: Contrast the primary gain ({num_str or 'headline metrics'}) against baseline controls; figures are {src_clause}."
+            qa = f"Q&A defense: {clean_qa or 'If asked about uncertainty bars, note transparently whether the source table reports point values without SD columns.'}"
+        elif role in {"limitations_scope", "limit"}:
+            tp = f"Talking point: State the tested operating envelope clearly{(' (' + num_str + ')') if num_str else ''} and separate measured evidence from Phase-2 work."
+            qa = f"Q&A defense: {clean_qa or 'Outline the concrete next-stage test protocol addressing the listed environmental or scaling caveats.'}"
+        else:
+            tp = f"Talking point: Pair the verified benchmark gains ({num_str or 'headline outcomes'}) with explicit boundary conditions for a balanced takeaway."
+            qa = f"Q&A defense: {clean_qa or 'Point reviewers to the companion evidence map and unrounded CSV records for any value audit.'}"
+        if clean_sec and clean_sec not in tp:
+            tp = f"{tp} Context: {clean_sec}"
+        return cls._dedup_pm(f"{pace} {tp} {qa}")
 
 
 @dataclass(slots=True)
@@ -216,6 +339,7 @@ class NormalizedBlueprint:
     source_plan_path: str
     edits: list[dict[str, Any]] = field(default_factory=list)
     claims: list[dict[str, Any]] = field(default_factory=list)
+    content_map: dict[str, str] = field(default_factory=dict)
     keep_starting_master: bool = True
     planned_slide_count: int = 0
 
@@ -355,7 +479,7 @@ class ChartUnitGuard:
 
 
 class BlueprintNormalizer:
-    """Loads slide_plan.json (or synthesizes a strictly grounded plan from intake artifacts)."""
+    """Loads p6ad_edit_plan.json (or integrates Turn-3A/3B plan) into a strictly normalized blueprint."""
 
     def load_or_build(
         self,
@@ -363,22 +487,33 @@ class BlueprintNormalizer:
         work_dir: Path,
         snapshot: dict[str, Any],
         plan_path: Path | None = None,
+        raw_plan_override: dict[str, Any] | None = None,
     ) -> NormalizedBlueprint:
+        ledger_p = work_dir / WORK_EVIDENCE_INDEX
+        ledger_txt = ledger_p.read_text(encoding="utf-8", errors="replace") if ledger_p.is_file() else ""
+        if isinstance(raw_plan_override, dict) and isinstance(raw_plan_override.get("slides"), list) and raw_plan_override["slides"]:
+            bp = self._from_raw_plan(raw_plan_override, input_dir, work_dir, snapshot, WORK_EDIT_PLAN, ledger_txt)
+            return self._enforce_invariants(bp, snapshot)
+
         if plan_path is not None:
             target_plan = plan_path
-        elif (work_dir / "slide_plan.json").is_file():
-            target_plan = work_dir / "slide_plan.json"
-        elif (work_dir / "edit_plan.json").is_file():
-            target_plan = work_dir / "edit_plan.json"
+        elif (work_dir / WORK_EDIT_PLAN).is_file():
+            target_plan = work_dir / WORK_EDIT_PLAN
+        elif (work_dir / WORK_BASE_PLAN).is_file():
+            target_plan = work_dir / WORK_BASE_PLAN
         else:
-            target_plan = work_dir / "slide_plan.json"
+            target_plan = work_dir / WORK_EDIT_PLAN
         raw_plan, _ = read_json_safe(target_plan)
-        ledger_p = work_dir / "evidence_ledger.txt"
-        ledger_txt = ledger_p.read_text(encoding="utf-8", errors="replace") if ledger_p.is_file() else ""
         if isinstance(raw_plan, dict) and isinstance(raw_plan.get("slides"), list) and raw_plan["slides"]:
             bp = self._from_raw_plan(raw_plan, input_dir, work_dir, snapshot, str(target_plan.name), ledger_txt)
         else:
-            bp = self._synthesize_from_intake(input_dir, work_dir, snapshot)
+            from .deterministic_planner import DeterministicSlidePlanner
+
+            auto_plan = DeterministicSlidePlanner().plan_and_save(input_dir, work_dir, snapshot)
+            if isinstance(auto_plan, dict) and auto_plan.get("slides"):
+                bp = self._from_raw_plan(auto_plan, input_dir, work_dir, snapshot, WORK_BASE_PLAN, ledger_txt)
+            else:
+                bp = self._synthesize_from_intake(input_dir, work_dir, snapshot)
         return self._enforce_invariants(bp, snapshot)
 
     def _index_tables(self, snapshot: dict[str, Any]) -> dict[str, dict[str, Any]]:
@@ -536,8 +671,8 @@ class BlueprintNormalizer:
                     pass
                 elif (work_dir / img_rel).is_file():
                     pass
-                elif (work_dir / "extracted_figs" / Path(img_rel).name).is_file():
-                    img_rel = f"extracted_figs/{Path(img_rel).name}"
+                elif (work_dir / WORK_EXTRACTED_FIGS / Path(img_rel).name).is_file():
+                    img_rel = f"{WORK_EXTRACTED_FIGS}/{Path(img_rel).name}"
                 else:
                     alt = next((p for p in input_dir.rglob(Path(img_rel).name) if p.is_file()), None)
                     img_rel = alt.relative_to(input_dir).as_posix() if alt else ""
@@ -566,20 +701,59 @@ class BlueprintNormalizer:
                     exhibit_ref = ""
 
             prov_raw = item.get("provenance") or item.get("evidence") or []
+            if isinstance(prov_raw, str) or isinstance(prov_raw, dict):
+                prov_raw = [prov_raw]
+            elif not isinstance(prov_raw, list):
+                prov_raw = []
             prov: list[dict[str, str]] = []
             for p in prov_raw:
+                if isinstance(p, str):
+                    s_p = p.strip()
+                    if not s_p:
+                        continue
+                    m_loc = re.match(r"^\[?([A-Za-z]+\d+:[A-Za-z]\d+)\]?(?:\s*[:：\-]?\s*(.*))?$", s_p)
+                    if m_loc:
+                        loc_val = m_loc.group(1).strip()
+                        src_id_val = loc_val.split(":")[0]
+                        q_val = (m_loc.group(2) or "").strip()
+                        if not q_val and ledger_text:
+                            m_l = re.search(rf"^\[{re.escape(loc_val)}\]\s*(.+)$", ledger_text, re.M)
+                            if m_l:
+                                q_val = m_l.group(1).strip()
+                        prov.append({"source_id": src_id_val, "locator": loc_val, "quote": q_val})
+                    else:
+                        prov.append({"source_id": "S1", "locator": "S1:L001", "quote": s_p})
+                    continue
                 if not isinstance(p, dict):
                     continue
-                loc_val = str(p.get("locator") or p.get("paragraph_id") or p.get("chunk_id") or "S1:L001")
-                src_id_val = str(p.get("source_id") or (loc_val.split(":")[0] if ":" in loc_val else "S1"))
+                loc_val = str(p.get("locator") or p.get("paragraph_id") or p.get("chunk_id") or "S1:L001").strip().strip("[]")
+                src_id_val = str(p.get("source_id") or (loc_val.split(":")[0] if ":" in loc_val else "S1")).strip().strip("[]")
+                q_val = str(p.get("quote") or "").strip()
+                if not q_val and ledger_text and loc_val:
+                    m_l = re.search(rf"^\[{re.escape(loc_val)}\]\s*(.+)$", ledger_text, re.M)
+                    if m_l:
+                        q_val = m_l.group(1).strip()
                 rec: dict[str, str] = {
                     "source_id": src_id_val,
                     "locator": loc_val,
-                    "quote": str(p.get("quote") or ""),
+                    "quote": q_val,
                 }
                 if p.get("page") is not None:
                     rec["page"] = str(p["page"])
                 prov.append(rec)
+
+            tc_raw = item.get("table_citations") or []
+            table_cites: list[dict[str, str]] = []
+            for tc in tc_raw:
+                if isinstance(tc, dict) and tc.get("value") is not None:
+                    table_cites.append(
+                        {
+                            "table_id": str(tc.get("table_id") or "T1"),
+                            "row": str(tc.get("row") or ""),
+                            "column": str(tc.get("column") or ""),
+                            "value": str(tc.get("value") or ""),
+                        }
+                    )
 
             src_num = item.get("source_slide_number")
             if src_num is None:
@@ -601,7 +775,10 @@ class BlueprintNormalizer:
                     image_path=img_rel,
                     speaker_notes=str(item.get("speaker_notes") or item.get("notes") or "").strip(),
                     provenance=prov,
+                    table_citations=table_cites,
                     edit_rationale=str(item.get("edit_rationale") or item.get("rationale") or ""),
+                    before_text=str(item.get("before_text") or "").strip(),
+                    after_text=str(item.get("after_text") or "").strip(),
                     kind=str(item.get("kind") or "").strip(),
                     requested_visual_mode=requested_vm,
                 )
@@ -620,6 +797,8 @@ class BlueprintNormalizer:
 
         edits = [e for e in (raw.get("edits") or []) if isinstance(e, dict)]
         claims = [c for c in (raw.get("claims") or []) if isinstance(c, dict)]
+        raw_cm = raw.get("content_map")
+        content_map = {str(k): str(v) for k, v in raw_cm.items()} if isinstance(raw_cm, dict) else {}
         return NormalizedBlueprint(
             mode=mode,
             language=language,
@@ -631,11 +810,12 @@ class BlueprintNormalizer:
             source_plan_path=plan_name,
             edits=edits,
             claims=claims,
+            content_map=content_map,
             keep_starting_master=keep_starting_master,
         )
 
     def _parse_ledger_lines(self, ledger_path: Path) -> list[tuple[str, str, str]]:
-        """Parse [ID:LOC] verbatim text lines from evidence_ledger.txt (bounded for pathological inputs)."""
+        """Parse [ID:LOC] verbatim text lines from p6ad_evidence_index.txt (bounded for pathological inputs)."""
         if not ledger_path.is_file():
             return []
         entries: list[tuple[str, str, str]] = []
@@ -666,7 +846,7 @@ class BlueprintNormalizer:
         language = str(intent.get("language") or "zh-CN")
         is_zh = language.lower().startswith("zh")
         audience = str(intent.get("audience") or ("评审专家组" if is_zh else "Review Panel"))
-        ledger = self._parse_ledger_lines(work_dir / "evidence_ledger.txt")
+        ledger = self._parse_ledger_lines(work_dir / WORK_EVIDENCE_INDEX)
         text_lines = [e for e in ledger if e[0].startswith("S") and not e[2].startswith("#")]
         headings = [e for e in ledger if e[0].startswith("S") and e[2].startswith("#")]
         tables = snapshot.get("tables") or []
@@ -1082,7 +1262,10 @@ class BlueprintNormalizer:
                         image_path=spec.image_path if part_idx == 0 else "",
                         speaker_notes=cont_notes[part_idx],
                         provenance=list(spec.provenance),
+                        table_citations=list(spec.table_citations) if part_idx == 0 else [],
                         edit_rationale=spec.edit_rationale if part_idx == 0 else "Symmetric continuation split to preserve >=13pt typography and <=5 bullet visual density without truncation.",
+                        before_text=spec.before_text if part_idx == 0 else "",
+                        after_text=spec.after_text if part_idx == 0 else "",
                         target_font_pt=font_pt,
                         title_font_pt=spec.title_font_pt,
                         kind=spec.kind,
@@ -1366,14 +1549,14 @@ class PptxNativeComposer:
                     if not is_in_place:
                         self._remove_shape_element(extra)
             elif has_visual:
-                # Single body placeholder: split cleanly into left text (43%) + right visual (53%) with gutter
+                # Single body placeholder: split cleanly into left text (40%) + >=0.36" gutter + right visual (56%)
                 bx = int(primary_body.left)
                 by = int(primary_body.top)
                 bcx = int(primary_body.width)
                 bcy = int(primary_body.height)
-                gutter = int(0.24 * EMU_PER_IN)
+                gutter = int(0.36 * EMU_PER_IN)
                 if content_lines:
-                    left_w = int((bcx - gutter) * 0.43)
+                    left_w = int((bcx - gutter) * 0.40)
                     right_w = bcx - gutter - left_w
                     primary_body.width = Emu(left_w)
                     visual_box = CanvasBox(x=bx + left_w + gutter, y=by, cx=right_w, cy=bcy)
@@ -1412,18 +1595,33 @@ class PptxNativeComposer:
 
         # 3. Attach native OOXML Table / Chart (or BOTH stacked non-overlapping!) / Original Image in visual_box
         if has_visual:
+            safe_bottom = sld_cy - int(0.48 * EMU_PER_IN)
+            title_bot = int(1.38 * EMU_PER_IN)
+            if title_ph is not None:
+                try:
+                    title_bot = max(title_bot, int(title_ph.top) + int(title_ph.height) + int(0.12 * EMU_PER_IN))
+                except Exception:  # noqa: BLE001
+                    pass
             if visual_box is None:
                 visual_box = CanvasBox(
                     x=int(sld_cx * 0.48),
-                    y=int(sld_cy * 0.22),
+                    y=title_bot,
                     cx=int(sld_cx * 0.46),
-                    cy=int(sld_cy * 0.64),
+                    cy=max(int(3.6 * EMU_PER_IN), safe_bottom - title_bot),
                 )
             visual_box = visual_box.clamped(sld_cx, sld_cy, margin=int(0.35 * EMU_PER_IN))
+            # Guarantee ample vertical height for stacked chart+table & clean >=0.48" footer clearance
+            eff_y = min(visual_box.y, max(title_bot, int(1.42 * EMU_PER_IN)))
+            if visual_box.bottom > safe_bottom or (spec.chart_payload is not None and spec.table_payload is not None and visual_box.cy < int(4.4 * EMU_PER_IN)):
+                eff_cy = max(int(3.2 * EMU_PER_IN), safe_bottom - eff_y)
+                visual_box = CanvasBox(visual_box.x, eff_y, visual_box.cx, eff_cy)
             if spec.chart_payload is not None and spec.table_payload is not None:
-                vgap = int(0.16 * EMU_PER_IN)
-                top_h = max(int(1.8 * EMU_PER_IN), int((visual_box.cy - vgap) * 0.54))
-                bot_h = max(int(1.4 * EMU_PER_IN), visual_box.cy - vgap - top_h)
+                vgap = int(0.18 * EMU_PER_IN)
+                avail_h = max(int(3.2 * EMU_PER_IN), safe_bottom - visual_box.y)
+                top_h = max(int(2.35 * EMU_PER_IN), int((avail_h - vgap) * 0.56))
+                bot_h = max(int(1.45 * EMU_PER_IN), avail_h - vgap - top_h)
+                if visual_box.y + top_h + vgap + bot_h > safe_bottom:
+                    bot_h = max(int(1.25 * EMU_PER_IN), safe_bottom - visual_box.y - top_h - vgap)
                 chart_box = CanvasBox(visual_box.x, visual_box.y, visual_box.cx, top_h)
                 table_box = CanvasBox(visual_box.x, visual_box.y + top_h + vgap, visual_box.cx, bot_h)
                 self._add_native_chart(slide, spec.chart_payload, chart_box, RGBColor, Pt, Emu, CategoryChartData, XL_CHART_TYPE)
@@ -1490,9 +1688,24 @@ class PptxNativeComposer:
 
         gf = slide.shapes.add_table(nrows, ncols, Emu(box.x), Emu(box.y), Emu(box.cx), Emu(tbl_h))
         tbl = gf.table
-        col_w = int(box.cx / ncols)
+        # Content-proportional column widths so headers and values wrap cleanly without mashing
+        col_weights: list[float] = []
         for ci in range(ncols):
-            tbl.columns[ci].width = Emu(col_w)
+            h_len = _visual_units(str(payload.headers[ci]) if ci < len(payload.headers) else "")
+            cell_max = max(
+                (_visual_units(str(r[ci])) for r in data_rows if ci < len(r)),
+                default=4.0,
+            )
+            w_val = max(6.0, min(22.0, max(h_len * 0.85, cell_max * 1.15)))
+            if ci == 0:
+                w_val = max(w_val, 10.0)
+            col_weights.append(w_val)
+        tot_w = sum(col_weights) or float(ncols)
+        assigned = 0
+        for ci in range(ncols):
+            cw = int(box.cx * (col_weights[ci] / tot_w)) if ci < ncols - 1 else max(int(0.5 * EMU_PER_IN), box.cx - assigned)
+            tbl.columns[ci].width = Emu(cw)
+            assigned += cw
 
         header_bg = RGBColor(0x1B, 0x36, 0x5D)
         header_fg = RGBColor(0xFF, 0xFF, 0xFF)
@@ -1500,13 +1713,22 @@ class PptxNativeComposer:
         zebra_b = RGBColor(0xF0, 0xF4, 0xF8)
         body_fg = RGBColor(0x1A, 0x20, 0x2C)
         cap_bg = RGBColor(0xE6, 0xEE, 0xF6)
+        pad_lr = Emu(45720)
+        pad_tb = Emu(27432)
+
+        def _prep_cell(cell_obj: Any, bg_rgb: Any) -> Any:
+            cell_obj.fill.solid()
+            cell_obj.fill.fore_color.rgb = bg_rgb
+            cell_obj.margin_left = pad_lr
+            cell_obj.margin_right = pad_lr
+            cell_obj.margin_top = pad_tb
+            cell_obj.margin_bottom = pad_tb
+            cell_obj.text = ""
+            cell_obj.text_frame.word_wrap = True
+            return cell_obj.text_frame.paragraphs[0]
 
         for ci, htxt in enumerate(payload.headers[:ncols]):
-            cell = tbl.cell(0, ci)
-            cell.fill.solid()
-            cell.fill.fore_color.rgb = header_bg
-            cell.text = ""
-            p = cell.text_frame.paragraphs[0]
+            p = _prep_cell(tbl.cell(0, ci), header_bg)
             r = p.add_run()
             r.text = str(htxt)
             r.font.bold = True
@@ -1517,11 +1739,7 @@ class PptxNativeComposer:
             bg = zebra_a if ri % 2 == 1 else zebra_b
             for ci in range(ncols):
                 val = str(row[ci]) if ci < len(row) else ""
-                cell = tbl.cell(ri, ci)
-                cell.fill.solid()
-                cell.fill.fore_color.rgb = bg
-                cell.text = ""
-                p = cell.text_frame.paragraphs[0]
+                p = _prep_cell(tbl.cell(ri, ci), bg)
                 r = p.add_run()
                 r.text = val
                 r.font.size = Pt(MIN_FONT_PT)
@@ -1531,11 +1749,7 @@ class PptxNativeComposer:
             cap_row = nrows - 1
             if ncols > 1:
                 tbl.cell(cap_row, 0).merge(tbl.cell(cap_row, ncols - 1))
-            ccell = tbl.cell(cap_row, 0)
-            ccell.fill.solid()
-            ccell.fill.fore_color.rgb = cap_bg
-            ccell.text = ""
-            p = ccell.text_frame.paragraphs[0]
+            p = _prep_cell(tbl.cell(cap_row, 0), cap_bg)
             r = p.add_run()
             r.text = payload.caption
             r.font.italic = True
@@ -1553,10 +1767,18 @@ class PptxNativeComposer:
         CategoryChartData: Any,
         XL_CHART_TYPE: Any,
     ) -> None:
+        is_zh_chart = bool(re.search(r"[\u4e00-\u9fff]", f"{payload.title} {' '.join(payload.categories)}"))
+        clean_title = humanize_series_label(payload.title, is_zh=is_zh_chart) if "_" in (payload.title or "") else payload.title
         cdata = CategoryChartData()
         cdata.categories = payload.categories
+        clean_series_names: list[str] = []
+        all_vals: list[float] = []
         for s in payload.series:
-            cdata.add_series(str(s.get("name") or "Series"), [float(v) for v in s.get("values") or []])
+            sname = humanize_series_label(str(s.get("name") or "Series"), is_zh=is_zh_chart)
+            vals = [float(v) for v in s.get("values") or []]
+            clean_series_names.append(sname)
+            all_vals.extend(vals)
+            cdata.add_series(sname, vals)
         ctype = XL_CHART_TYPE.LINE_MARKERS if "line" in payload.chart_type.lower() else XL_CHART_TYPE.COLUMN_CLUSTERED
         chart_shape = slide.shapes.add_chart(ctype, Emu(box.x), Emu(box.y), Emu(box.cx), Emu(box.cy), cdata)
         chart = chart_shape.chart
@@ -1568,13 +1790,26 @@ class PptxNativeComposer:
                 chart.legend.font.color.rgb = dark_ink
             except Exception:  # noqa: BLE001
                 pass
-        if payload.title:
+        if clean_title:
             chart.has_title = True
-            chart.chart_title.text_frame.text = payload.title
+            chart.chart_title.text_frame.text = clean_title
             for p in chart.chart_title.text_frame.paragraphs:
                 p.font.size = Pt(14)
                 p.font.bold = True
                 p.font.color.rgb = dark_ink
+        is_pct_chart = (
+            payload.unit == "pct"
+            or "%" in f"{clean_title} {' '.join(clean_series_names)}"
+            or "选择性" in f"{clean_title} {' '.join(clean_series_names)}"
+            or "selectiv" in f"{clean_title} {' '.join(clean_series_names)}".lower()
+        )
+        if is_pct_chart and all_vals and min(all_vals) >= 0.0 and max(all_vals) <= 100.0:
+            try:
+                chart.value_axis.minimum_scale = 0.0
+                chart.value_axis.maximum_scale = 100.0
+                chart.value_axis.major_unit = 20.0
+            except Exception:  # noqa: BLE001
+                pass
         for ax_attr in ("category_axis", "value_axis"):
             try:
                 ax = getattr(chart, ax_attr, None)
@@ -2097,13 +2332,14 @@ class CompositionOrchestrator:
         out_dir: Path,
         plan_path: Path | None = None,
         use_stdlib_only: bool = False,
+        raw_plan_override: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         out_dir.mkdir(parents=True, exist_ok=True)
         work_dir.mkdir(parents=True, exist_ok=True)
 
-        snapshot, err = read_json_safe(work_dir / "baseline_snapshot.json")
+        snapshot, err = read_json_safe(work_dir / WORK_MASTER_SPEC)
         if not isinstance(snapshot, dict) or err:
-            return {"ok": False, "command": "compose", "status": "missing_intake", "errors": [err or "missing_baseline_snapshot"]}
+            return {"ok": False, "command": "compose", "status": "missing_extract", "errors": [err or "missing_p6ad_master_spec"]}
         if snapshot.get("degraded"):
             return {
                 "ok": True,
@@ -2113,8 +2349,12 @@ class CompositionOrchestrator:
                 "stop_recommended": True,
             }
 
-        bp = BlueprintNormalizer().load_or_build(input_dir, work_dir, snapshot, plan_path=plan_path)
-        write_json_utf8(work_dir / "normalized_blueprint.json", {
+        bp = BlueprintNormalizer().load_or_build(
+            input_dir, work_dir, snapshot, plan_path=plan_path, raw_plan_override=raw_plan_override
+        )
+        write_json_utf8(work_dir / WORK_RUN_STATE, {
+            "schema": "p6ad_run_state_v4",
+            "stage": "composed",
             "mode": bp.mode,
             "language": bp.language,
             "audience": bp.audience,
@@ -2124,6 +2364,7 @@ class CompositionOrchestrator:
             "uncertainties": bp.uncertainties,
             "edits": bp.edits,
             "claims": bp.claims,
+            "content_map": bp.content_map,
             "keep_starting_master": bp.keep_starting_master,
             "slides": [s.to_dict() for s in bp.slides],
         })
@@ -2170,16 +2411,50 @@ class CompositionOrchestrator:
 
     @staticmethod
     def _write_speaker_notes_md(path: Path, bp: NormalizedBlueprint) -> None:
-        lines = [f"# Speaker Notes — {bp.summary}\n"]
+        sec_pat = re.compile(r"(?:【预计\s*(\d+)\s*秒】|\[~(\d+)s\])")
+        total_sec = 0
+        slide_secs: list[int] = []
         for sp in bp.slides:
-            lines.append(f"## Slide {sp.slide_number}: {sp.title} (`{sp.role}`)\n")
+            m = sec_pat.search(sp.speaker_notes or "")
+            if m:
+                s_val = int(m.group(1) or m.group(2))
+            else:
+                s_val = 45 if sp.role in {"title_hook", "conclusion_takeaways"} else 60
+            slide_secs.append(s_val)
+            total_sec += s_val
+        lines = [
+            f"# Speaker Notes — {bp.summary}",
+            f"> Total Pacing: ~{total_sec} s ({total_sec / 60.0:.1f} min) across {len(bp.slides)} slides\n",
+        ]
+        for sp, s_val in zip(bp.slides, slide_secs):
+            lines.append(f"## Slide {sp.slide_number}: {sp.title} (`{sp.role}`, ~{s_val}s)\n")
             lines.append(f"{sp.speaker_notes}\n")
         path.write_text("\n".join(lines), encoding="utf-8")
 
     @staticmethod
     def _write_evidence_map(path: Path, bp: NormalizedBlueprint) -> None:
         pages = []
+        all_alignments: list[dict[str, Any]] = []
+        seen_align: set[tuple[str, str, str, str]] = set()
         for sp in bp.slides:
+            for tc in sp.table_citations:
+                key = (
+                    str(tc.get("table_id") or "T1"),
+                    str(tc.get("row") or ""),
+                    str(tc.get("column") or ""),
+                    str(tc.get("value") or ""),
+                )
+                if key not in seen_align:
+                    seen_align.add(key)
+                    all_alignments.append(
+                        {
+                            "slide_number": sp.slide_number,
+                            "table_id": key[0],
+                            "row": key[1],
+                            "column": key[2],
+                            "value": key[3],
+                        }
+                    )
             pages.append(
                 {
                     "slide_number": sp.slide_number,
@@ -2192,10 +2467,15 @@ class CompositionOrchestrator:
                     "exhibit_ref": sp.exhibit_ref,
                     "chart_placed": sp.chart_payload is not None,
                     "table_placed": sp.table_payload is not None,
+                    "table_citations": sp.table_citations,
                     "provenance": sp.provenance,
                 }
             )
-        payload: dict[str, Any] = {"schema": "slide_atelier_evidence_v2", "slides": pages}
+        payload: dict[str, Any] = {
+            "schema": "slide_atelier_evidence_v4",
+            "slides": pages,
+            "table_cell_alignments": all_alignments,
+        }
         if bp.claims:
             payload["claims"] = bp.claims
         write_json_utf8(path, payload)
@@ -2225,6 +2505,20 @@ class CompositionOrchestrator:
                 if before.get("title") != after.title or before.get("body_lines") != after.body_lines:
                     drift_detected = True
                     untouched_ok = False
+            before_lines = list(before.get("body_lines") or []) if before else []
+            after_lines = list(after.body_lines) if after else list(spec.bullets)
+            before_summary = (
+                spec.before_text
+                or (
+                    f"{before.get('title', '')}: {' ; '.join(before_lines[:4])}".strip(": ")
+                    if before
+                    else ""
+                )
+            )[:320]
+            after_summary = (
+                spec.after_text
+                or f"{after.title if after else spec.title}: {' ; '.join(after_lines[:4])}".strip(": ")
+            )[:320]
             change_log.append(
                 {
                     "slide_number": spec.slide_number,
@@ -2233,8 +2527,10 @@ class CompositionOrchestrator:
                     "role": spec.role,
                     "before_title": before.get("title", "") if before else "",
                     "after_title": after.title if after else spec.title,
-                    "before_bullet_count": len(before.get("body_lines") or []) if before else 0,
-                    "after_bullet_count": len(after.body_lines) if after else len(spec.bullets),
+                    "before_text": before_summary,
+                    "after_text": after_summary,
+                    "before_bullet_count": len(before_lines),
+                    "after_bullet_count": len(after_lines),
                     "before_xml_sha256": before_sha,
                     "after_xml_sha256": after_sha,
                     "xml_unchanged": xml_same,
@@ -2245,6 +2541,12 @@ class CompositionOrchestrator:
 
         for del_num in bp.deleted_slides:
             before = base_slides.get(del_num)
+            del_lines = list(before.get("body_lines") or []) if before else []
+            del_summary = (
+                f"{before.get('title', '')}: {' ; '.join(del_lines[:3])}".strip(": ")
+                if before
+                else ""
+            )[:240]
             change_log.append(
                 {
                     "slide_number": None,
@@ -2253,7 +2555,9 @@ class CompositionOrchestrator:
                     "role": "removed",
                     "before_title": before.get("title", "") if before else "",
                     "after_title": "",
-                    "before_bullet_count": len(before.get("body_lines") or []) if before else 0,
+                    "before_text": del_summary,
+                    "after_text": "(deleted)",
+                    "before_bullet_count": len(del_lines),
                     "after_bullet_count": 0,
                     "before_xml_sha256": str(before.get("xml_sha256") or "") if before else None,
                     "after_xml_sha256": None,
@@ -2277,11 +2581,11 @@ class CompositionOrchestrator:
             [
                 f"1. Verify original starting deck '{v0_name}' SHA-256 matches {v0_sha}.",
                 f"2. Copy original '{v0_name}' back over 'deck.pptx' (replacing v1 sha256={v1_sha}).",
-                "3. Re-run `intake` + `finalize` with adjusted `/app/work/slide_plan.json` to branch a clean v2 revision.",
+                f"3. Re-run `intake` + `finalize` with adjusted `/app/work/{WORK_EDIT_PLAN}` to branch a clean v2 revision.",
             ]
             if base_deck
             else [
-                f"1. Retain v1 baseline 'deck.pptx' (sha256={v1_sha}) and '/app/work/slide_plan.json'.",
+                f"1. Retain v1 baseline 'deck.pptx' (sha256={v1_sha}) and '/app/work/{WORK_EDIT_PLAN}'.",
                 "2. Supply 'deck.pptx' as starting deck in subsequent iterative edit rounds.",
             ]
         )

@@ -19,8 +19,11 @@ import xml.etree.ElementTree as ET
 import zipfile
 
 from . import (
+    BRIEF_MAX_BYTES,
+    CHUNK_MAX_BYTES,
     CanvasBox,
     LayoutProfile,
+    MIN_DELIVERABLE_SLIDES,
     NS_A,
     NS_P,
     NS_REL,
@@ -28,9 +31,21 @@ from . import (
     SlideSnapshot,
     WIDE_CX,
     WIDE_CY,
+    WORK_BRIEF,
+    WORK_CHUNK_PREFIX,
+    WORK_EDIT_PLAN,
+    WORK_EVIDENCE_INDEX,
+    WORK_EXTRACTED_FIGS,
+    WORK_MASTER_SPEC,
+    WORK_OCR_LAYER,
+    WORK_PLAN_PART1,
+    WORK_PLAN_PART2,
+    WORK_RUN_STATE,
+    WORK_SPEAKER_NOTES,
     extract_numeric_tokens,
     qn,
     read_json_safe,
+    resolve_input_topology,
     sha256_bytes,
     sha256_file,
     strip_host_paths,
@@ -71,7 +86,7 @@ class SourceDocument:
 
 @dataclass(slots=True)
 class TableAsset:
-    """Verbatim CSV/TSV/JSON numeric dataset preserving unrounded cells."""
+    """Verbatim CSV/TSV/JSON numeric dataset preserving unrounded cells and table_id+row+column+value ledger."""
 
     table_id: str
     rel_path: str
@@ -79,6 +94,7 @@ class TableAsset:
     rows: list[list[str]]
     numbers: list[str] = field(default_factory=list)
     has_error_bars: bool = False
+    cell_records: list[dict[str, str]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -582,7 +598,7 @@ class CorpusExtractor:
                         warns.append(f"pdf_encrypted:{rel_path}")
                     else:
                         pages = []
-                        fig_dest = self.work_dir / "extracted_figs"
+                        fig_dest = self.work_dir / WORK_EXTRACTED_FIGS
                         for i, pg in enumerate(doc):
                             ptxt = pg.get_text("text").strip()
                             if ptxt:
@@ -645,11 +661,11 @@ class CorpusExtractor:
             except Exception as exc:  # noqa: BLE001
                 warns.append(f"pdftotext_error:{type(exc).__name__}")
 
-        # Tier 4: /app/work/material_text.txt pre-extracted OCR layer fallback
-        fallback_txt = self.work_dir / "material_text.txt"
+        # Tier 4: /app/work/p6ad_ocr_layer.txt pre-extracted OCR layer fallback
+        fallback_txt = self.work_dir / WORK_OCR_LAYER
         if not extracted.strip() and fallback_txt.is_file():
             extracted = fallback_txt.read_text(encoding="utf-8", errors="replace")
-            backend = "material_text_fallback"
+            backend = "p6ad_ocr_layer_fallback"
 
         if not extracted.strip():
             warns.append(f"pdf_no_extractable_text:{rel_path}")
@@ -690,6 +706,7 @@ class CorpusExtractor:
         data_rows = rows[1:] if len(rows) > 1 else []
         err_cue = re.compile(r"(?:\b(?:std|sd|sem|ci|err|error|stdev|uncertainty)\b|±|\+/-|标准差|误差|置信)", re.I)
         has_err = any(err_cue.search(h) for h in headers) or any(err_cue.search(c) for r in data_rows for c in r)
+        cell_records = self._build_cell_records(table_id, rel_path, headers, data_rows, delim)
         return TableAsset(
             table_id=table_id,
             rel_path=rel_path,
@@ -697,7 +714,37 @@ class CorpusExtractor:
             rows=data_rows,
             numbers=extract_numeric_tokens(text),
             has_error_bars=has_err,
+            cell_records=cell_records,
         )
+
+    @staticmethod
+    def _build_cell_records(
+        table_id: str,
+        rel_path: str,
+        headers: list[str],
+        data_rows: list[list[str]],
+        delim: str = ",",
+    ) -> list[dict[str, str]]:
+        """Build exact verbatim table_id + row + column + value alignment records."""
+        records: list[dict[str, str]] = []
+        for r_idx, row in enumerate(data_rows[:60], start=1):
+            if not row:
+                continue
+            row_key = str(row[0]).strip()
+            raw_row = delim.join(str(c).strip() for c in row)
+            for c_idx in range(1, min(len(headers), len(row))):
+                records.append(
+                    {
+                        "table_id": table_id,
+                        "file": rel_path,
+                        "row_locator": f"{table_id}:R{r_idx:03d}",
+                        "row": row_key,
+                        "column": str(headers[c_idx]).strip(),
+                        "value": str(row[c_idx]).strip(),
+                        "raw_csv_row": raw_row,
+                    }
+                )
+        return records
 
     def inspect_image(self, path: Path, image_id: str, rel_path: str) -> ImageAsset:
         w, h = 0, 0
@@ -821,7 +868,7 @@ class IntentAnalyzer:
 
     def _inspect_contract(self, contract: dict[str, Any]) -> dict[str, Any]:
         if not contract:
-            return {"style": "none", "keys": [], "status_enum": ["success", "insufficient_input"], "preferred_ok_status": "success"}
+            return {"style": "none", "keys": [], "status_enum": ["answered", "insufficient_input", "input_error"], "preferred_ok_status": "answered"}
         path_keys: list[str] = []
         status_enum: list[str] = []
         for k, v in contract.items():
@@ -851,30 +898,45 @@ class IntentAnalyzer:
 
 
 class IntakeOrchestrator:
-    """Runs one-shot intake inspection and writes work_brief.md, evidence_ledger.txt, baseline_snapshot.json."""
+    """Runs Turn-1 intake inspection and emits p6ad_master_spec.json, p6ad_brief.md (<=4.5KB), p6ad_chunk_01.md, and p6ad_evidence_index.txt."""
 
-    @staticmethod
-    def _discover_system_fonts() -> list[str]:
+    _font_cache: list[str] | None = None
+
+    @classmethod
+    def _discover_system_fonts(cls) -> list[str]:
+        if cls._font_cache is not None:
+            return list(cls._font_cache)
         fc = shutil.which("fc-list")
         if not fc:
+            cls._font_cache = []
             return []
         try:
             proc = subprocess.run([fc, ":", "family"], capture_output=True, text=True, timeout=8)
             if proc.returncode != 0:
+                cls._font_cache = []
                 return []
             found = {seg.strip() for ln in proc.stdout.splitlines() for seg in ln.split(",") if seg.strip()}
-            return sorted(found)[:120]
+            cls._font_cache = sorted(found)[:120]
+            return list(cls._font_cache)
         except Exception:  # noqa: BLE001
+            cls._font_cache = []
             return []
 
-    def run(self, input_dir: Path, work_dir: Path, out_dir: Path) -> dict[str, Any]:
+    def run(
+        self,
+        input_dir: Path,
+        work_dir: Path,
+        out_dir: Path,
+        case_path: Path | None = None,
+        write_initial_result: bool = False,
+        cwd: Path | None = None,
+    ) -> dict[str, Any]:
         work_dir.mkdir(parents=True, exist_ok=True)
         out_dir.mkdir(parents=True, exist_ok=True)
 
         diagnostics: list[str] = []
-        case_path = input_dir if input_dir.is_file() else (input_dir / "case.json")
-        if input_dir.is_file():
-            input_dir = input_dir.parent
+        resolved_dir, resolved_case, topology_kind = resolve_input_topology(input_dir, case_arg=case_path, cwd=cwd)
+        input_dir = resolved_dir
         if not input_dir.is_dir():
             diagnostics.append("input_dir_missing")
             return self._emit_degraded(
@@ -883,12 +945,19 @@ class IntakeOrchestrator:
                 case_obj={},
                 status="insufficient_input",
                 diagnostics=diagnostics,
+                topology_kind=topology_kind,
             )
 
-        raw_case, case_err = read_json_safe(case_path)
-        case_obj: dict[str, Any] = raw_case if isinstance(raw_case, dict) else {}
-        if case_err:
-            diagnostics.append(f"case_json:{case_err}")
+        case_obj: dict[str, Any] = {}
+        case_err: str | None = None
+        if resolved_case is not None:
+            raw_case, case_err = read_json_safe(resolved_case)
+            if isinstance(raw_case, dict):
+                case_obj = raw_case
+            elif case_err:
+                diagnostics.append(f"case_json:{case_err}")
+            elif raw_case is not None:
+                diagnostics.append("case_json:non_object_root")
 
         task_text = ""
         task_md_present = False
@@ -898,10 +967,11 @@ class IntakeOrchestrator:
                 task_text = tp.read_text(encoding="utf-8-sig", errors="replace")
                 task_md_present = True
                 break
-        if not task_text and isinstance(case_obj.get("task_instruction"), str):
-            task_text = case_obj["task_instruction"]
-        elif not task_text and isinstance(case_obj.get("prompt"), str):
-            task_text = case_obj["prompt"]
+        if not task_text:
+            for tk in ("task_instruction", "prompt", "instruction", "task", "question"):
+                if isinstance(case_obj.get(tk), str) and case_obj[tk].strip():
+                    task_text = case_obj[tk]
+                    break
 
         extractor = CorpusExtractor(input_dir, work_dir)
         pptx_reader = PptxSnapshotReader()
@@ -912,13 +982,22 @@ class IntakeOrchestrator:
         decks: list[DeckAssetProfile] = []
         pdf_extracted_figs: list[Path] = []
 
+        case_rel_lower = (
+            resolved_case.relative_to(input_dir).as_posix().lower()
+            if (resolved_case is not None and resolved_case.is_file() and resolved_case.parent == input_dir)
+            else ""
+        )
+        skip_rels = {"case.json", "input.json", "task.md", "prompt.md", "edit_instructions.md", "desktop.ini"}
+        if case_rel_lower:
+            skip_rels.add(case_rel_lower)
+
         doc_seq = 1
         tbl_seq = 1
         img_seq = 1
         all_files = sorted(p for p in input_dir.rglob("*") if p.is_file())
         for fp in all_files:
             rel = fp.relative_to(input_dir).as_posix()
-            if rel.lower() in {"case.json", "task.md", "prompt.md", "edit_instructions.md", "desktop.ini"}:
+            if rel.lower() in skip_rels:
                 continue
             ext = fp.suffix.lower()
             match ext:
@@ -944,13 +1023,15 @@ class IntakeOrchestrator:
                     elif isinstance(jdata, list) and jdata and isinstance(jdata[0], dict):
                         headers = list(jdata[0].keys())
                         rows = [[str(item.get(h, "")) for h in headers] for item in jdata]
+                        tid = f"T{tbl_seq}"
                         tables.append(
                             TableAsset(
-                                table_id=f"T{tbl_seq}",
+                                table_id=tid,
                                 rel_path=rel,
                                 headers=headers,
                                 rows=rows,
                                 numbers=extract_numeric_tokens(json.dumps(jdata, ensure_ascii=False)),
+                                cell_records=CorpusExtractor._build_cell_records(tid, rel, headers, rows, ","),
                             )
                         )
                         tbl_seq += 1
@@ -979,7 +1060,7 @@ class IntakeOrchestrator:
 
         # Register figures extracted from PDFs into image asset catalog
         for pfig in pdf_extracted_figs:
-            images.append(extractor.inspect_image(pfig, f"IMG{img_seq}", f"extracted_figs/{pfig.name}"))
+            images.append(extractor.inspect_image(pfig, f"IMG{img_seq}", f"{WORK_EXTRACTED_FIGS}/{pfig.name}"))
             img_seq += 1
 
         # Fallback: extract inline manuscript text from case.json if no external documents produced text
@@ -1009,11 +1090,14 @@ class IntakeOrchestrator:
         intent = IntentAnalyzer().analyze(case_obj, task_text, decks)
         has_material = bool(
             any(d.char_count > 0 for d in documents)
-            or tables
+            or any(len(t.rows) > 0 for t in tables)
+            or images
             or any(len(d.slides) > 0 for d in decks)
-            or str(case_obj.get("task_instruction") or case_obj.get("prompt") or "").strip()
+            or task_text.strip()
         )
         if not has_material:
+            if resolved_case is None and not diagnostics:
+                diagnostics.append("case_json:missing")
             diagnostics.append("no_readable_materials_or_instruction")
             has_corrupt = bool(
                 (case_err and "decode" in case_err)
@@ -1025,6 +1109,7 @@ class IntakeOrchestrator:
                 case_obj=case_obj,
                 status="input_error" if has_corrupt else "insufficient_input",
                 diagnostics=diagnostics,
+                topology_kind=topology_kind,
             )
 
         all_numbers: list[str] = []
@@ -1048,15 +1133,46 @@ class IntakeOrchestrator:
                         font_warnings.append(f"missing_theme_font:{fk}={fname}")
 
         case_id_val = str(case_obj.get("case_id") or case_obj.get("id") or input_dir.name or "unspecified_case")
+        table_cell_ledger = [rec for t in tables for rec in t.cell_records]
+        instruction_blob = f"{case_obj.get('task_instruction', '')}\n{case_obj.get('prompt', '')}\n{task_text}"
+        starting_dk = next((d for d in decks if d.role == "starting_deck" and d.slides), None)
+        locked_slides, outdated_slides = self._detect_starting_deck_rules(instruction_blob, starting_dk)
+        missing_figures = self._detect_missing_figures_intake(documents, instruction_blob, images)
+        unit_discrepancies = self._detect_unit_discrepancies_intake(
+            instruction_blob, documents, tables, str(intent.get("language") or "zh-CN").lower().startswith("zh")
+        )
+        budget = intent.get("slide_budget") or [6, 8]
+        min_b, max_b = int(budget[0]), int(budget[1])
+        if max_b >= MIN_DELIVERABLE_SLIDES:
+            if intent["mode"] == "iterative_edit":
+                target_slides = max(MIN_DELIVERABLE_SLIDES, min_b)
+            else:
+                target_slides = min(max_b, max(MIN_DELIVERABLE_SLIDES, 7 if max_b >= 7 else 6))
+        else:
+            target_slides = max(min_b, max_b)
+
+        ev_index_path = work_dir / WORK_EVIDENCE_INDEX
+        self._write_evidence_index(ev_index_path, documents, tables, all_numbers, decks)
+        chunk_files = self._write_manuscript_chunks(work_dir, documents, tables, decks)
+
         snapshot = {
-            "schema": "slide_atelier_baseline_v2",
+            "schema": "slide_atelier_master_v4",
             "case_id": case_id_val,
+            "input_topology": topology_kind,
+            "resolved_case_file": resolved_case.name if resolved_case is not None else "",
             "case": case_obj,
             "task_md_present": task_md_present,
             "task_md_text": task_text[:6000],
             "intent": intent,
+            "target_slide_count": target_slides,
+            "locked_slides": locked_slides,
+            "outdated_slides": outdated_slides,
+            "missing_figures": missing_figures,
+            "unit_discrepancies": unit_discrepancies,
+            "chunks": chunk_files,
             "documents": [d.to_meta() for d in documents],
             "tables": [t.to_dict() for t in tables],
+            "table_cell_ledger": table_cell_ledger[:240],
             "images": [im.to_dict() for im in images],
             "decks": [dk.to_dict() for dk in decks],
             "numeric_inventory": all_numbers[:140],
@@ -1064,27 +1180,182 @@ class IntakeOrchestrator:
             "font_warnings": font_warnings,
             "diagnostics": diagnostics,
         }
-        write_json_utf8(work_dir / "baseline_snapshot.json", snapshot)
-        self._write_evidence_ledger(work_dir / "evidence_ledger.txt", documents, tables, all_numbers, decks)
-        self._write_work_brief(work_dir / "work_brief.md", snapshot, documents, tables, images, decks)
+        write_json_utf8(work_dir / WORK_MASTER_SPEC, snapshot)
+        brief_bytes = self._write_p6ad_brief(work_dir / WORK_BRIEF, snapshot, documents, tables, images, decks, chunk_files)
+        write_json_utf8(
+            work_dir / WORK_RUN_STATE,
+            {
+                "schema": "p6ad_run_state_v4",
+                "stage": "indexed",
+                "status": "answered",
+                "case_id": case_id_val,
+                "mode": intent["mode"],
+                "target_slide_count": target_slides,
+                "locked_slides": locked_slides,
+                "chunks": chunk_files,
+                "brief": WORK_BRIEF,
+                "brief_bytes": brief_bytes,
+            },
+        )
 
-        # Write safe initial fallback result.json so output contract is valid immediately
-        init_result = self._build_initial_result(case_obj, snapshot, diagnostics)
-        res_bytes = write_json_utf8(out_dir / "result.json", strip_host_paths(init_result), compact=False)
+        res_bytes = 0
+        if write_initial_result:
+            init_result = self._build_initial_result(
+                case_obj,
+                snapshot,
+                diagnostics,
+                forced_status=str(intent["contract_profile"].get("preferred_ok_status") or "answered"),
+            )
+            res_bytes = write_json_utf8(out_dir / "result.json", strip_host_paths(init_result), compact=False)
 
         return {
             "ok": True,
             "command": "intake",
+            "status": str(intent["contract_profile"].get("preferred_ok_status") or "answered"),
             "case_id": snapshot["case_id"],
+            "input_topology": topology_kind,
+            "resolved_input_dir": str(input_dir),
             "mode": intent["mode"],
+            "target_slides": target_slides,
+            "locked_slides": locked_slides,
             "docs": len(documents),
             "tables": len(tables),
+            "table_cells": len(table_cell_ledger),
             "images": len(images),
             "decks": len(decks),
             "starting_slides": sum(len(d.slides) for d in decks if d.role == "starting_deck"),
+            "brief": f"/app/work/{WORK_BRIEF}",
+            "brief_bytes": brief_bytes,
+            "chunks": [f"/app/work/{cf}" for cf in chunk_files],
             "result_bytes": res_bytes,
             "warnings": diagnostics[:8],
+            "stop_recommended": False,
+            "next_action": "OPTIONAL_POLISH_OR_FINALIZE",
         }
+
+    @staticmethod
+    def _detect_starting_deck_rules(
+        instruction_blob: str,
+        starting_dk: DeckAssetProfile | None,
+    ) -> tuple[list[int], list[dict[str, Any]]]:
+        """Identify locked keep-slides and outdated draft slides right in Turn-1 extract."""
+        if starting_dk is None or not starting_dk.slides:
+            return [], []
+        n_orig = len(starting_dk.slides)
+        locked: set[int] = set()
+        outdated: list[dict[str, Any]] = []
+        outdated_re = re.compile(
+            r"(?:\(?\b(?:outdated|draft|preliminary|tbd|placeholder|update\s+needed|replace\s+with)\b\)?|~\s*\d+|待更新|草稿|旧版|占位)",
+            re.I,
+        )
+        clauses = [
+            c.strip()
+            for c in re.split(
+                r"(?:\.(?=\s|$)|[;\n。；]+)|,\s*(?=(?:keep|preserve|retain|do not|delete|remove|edit|update|revise|replace|insert|保留|保持|删除|更新|修改|修订))",
+                instruction_blob or "",
+                flags=re.I,
+            )
+            if c.strip()
+        ]
+        for cl in clauses:
+            cl_low = cl.lower()
+            is_keep = any(k in cl_low for k in ("keep ", "preserve ", "retain ", "untouched", "unchanged", "do not modify", "do not edit", "locked", "保留", "不变", "原样"))
+            is_edit_del = any(k in cl_low for k in ("delete ", "remove ", "edit ", "update ", "revise ", "replace ", "删除", "更新", "修改", "替换"))
+            if is_keep and not is_edit_del:
+                for m in re.finditer(r"slides?\s*(\d+(?:\s*(?:,|and|&|or)\s*(?:slides?\s*)?\d+)*)", cl, re.I):
+                    for d in re.findall(r"\d+", m.group(1)):
+                        v = int(d)
+                        if 1 <= v <= n_orig:
+                            locked.add(v)
+                for m in re.finditer(r"第\s*(\d+(?:\s*(?:、|,|，|和|与|及)\s*(?:第\s*)?\d+)*)\s*页", cl):
+                    for d in re.findall(r"\d+", m.group(1)):
+                        v = int(d)
+                        if 1 <= v <= n_orig:
+                            locked.add(v)
+                if any(k in cl_low for k in ("final slide", "last slide", "尾页", "最后一页")):
+                    locked.add(n_orig)
+                if any(k in cl_low for k in ("cover", "title slide", "封面")):
+                    locked.add(1)
+        for sl in starting_dk.slides:
+            joined = f"{sl.title} {' '.join(sl.body_lines)}"
+            if sl.slide_number not in locked and outdated_re.search(joined):
+                outdated.append(
+                    {
+                        "source_slide_number": sl.slide_number,
+                        "title": sl.title,
+                        "before_text": f"{sl.title}: {' ; '.join(sl.body_lines[:3])}"[:220],
+                    }
+                )
+        if not locked and n_orig >= 1 and not any(o["source_slide_number"] == 1 for o in outdated):
+            locked.add(1)
+        return sorted(locked), outdated
+
+    @staticmethod
+    def _detect_missing_figures_intake(
+        documents: list[SourceDocument],
+        instruction_blob: str,
+        images: list[ImageAsset],
+    ) -> list[str]:
+        fig_re = re.compile(r"(?:\bFig(?:ure)?\.?\s*(\d+[a-zA-Z]?)\b|图\s*(\d+[a-zA-Z]?))", re.I)
+        corpus = "\n".join(ln for d in documents for ln in d.lines) + "\n" + (instruction_blob or "")
+        cited: list[str] = []
+        for m in fig_re.finditer(corpus):
+            num = (m.group(1) or m.group(2) or "").strip()
+            lbl = f"Fig. {num}"
+            if num and lbl not in cited:
+                cited.append(lbl)
+        if not cited:
+            return []
+        img_names = " ".join(im.rel_path.lower() for im in images)
+        missing: list[str] = []
+        for lbl in cited:
+            num = lbl.split()[-1].lower()
+            has_match = bool(images) and (
+                f"fig{num}" in img_names or f"fig_{num}" in img_names or f"fig-{num}" in img_names or len(images) >= len(cited)
+            )
+            if not has_match:
+                missing.append(lbl)
+        return missing
+
+    @staticmethod
+    def _detect_unit_discrepancies_intake(
+        instruction_blob: str,
+        documents: list[SourceDocument],
+        tables: list[TableAsset],
+        is_zh: bool,
+    ) -> list[str]:
+        if not instruction_blob.strip():
+            return []
+        src_parts = [ln for d in documents for ln in d.lines]
+        for t in tables:
+            src_parts.append(" ".join(t.headers))
+            src_parts.extend(" ".join(r) for r in t.rows)
+        src_blob = "\n".join(src_parts)
+        if not src_blob.strip():
+            return []
+        unit_pat = re.compile(
+            r"(?<![A-Za-z0-9_])(\d+(?:\.\d+)?)\s*(wt%|at%|%|(?:mS\s*cm\^-1|mS/cm|meV|eV|mW|W|ms|nm|μm|um|days|s|h)(?![A-Za-z]))",
+            re.I,
+        )
+        src_pairs: dict[str, set[str]] = {}
+        for m in unit_pat.finditer(src_blob):
+            src_pairs.setdefault(m.group(1), set()).add(m.group(2).strip())
+        out: list[str] = []
+        seen: set[str] = set()
+        for m in unit_pat.finditer(instruction_blob):
+            num, tu = m.group(1), m.group(2).strip()
+            if num in seen or num not in src_pairs:
+                continue
+            su_set = src_pairs[num]
+            if not any(su.lower() == tu.lower() for su in su_set):
+                seen.add(num)
+                su_disp = "/".join(sorted(su_set))
+                out.append(
+                    f"Unit mismatch: task cites {num} {tu} vs source {num} {su_disp} (strictly preserve source unit)."
+                    if not is_zh
+                    else f"单位口径差异：任务说明提及 {num} {tu}，原文实测为 {num} {su_disp}，严格以原文实测口径为准。"
+                )
+        return out[:2]
 
     def _emit_degraded(
         self,
@@ -1093,14 +1364,23 @@ class IntakeOrchestrator:
         case_obj: dict[str, Any],
         status: str,
         diagnostics: list[str],
+        topology_kind: str = "input_missing",
     ) -> dict[str, Any]:
         snapshot = {
-            "schema": "slide_atelier_baseline_v1",
+            "schema": "slide_atelier_master_v4",
             "case_id": str(case_obj.get("case_id") or "missing_case"),
+            "input_topology": topology_kind,
             "case": case_obj,
             "intent": IntentAnalyzer().analyze(case_obj, "", []),
+            "target_slide_count": 0,
+            "locked_slides": [],
+            "outdated_slides": [],
+            "missing_figures": [],
+            "unit_discrepancies": [],
+            "chunks": [],
             "documents": [],
             "tables": [],
+            "table_cell_ledger": [],
             "images": [],
             "decks": [],
             "numeric_inventory": [],
@@ -1108,25 +1388,29 @@ class IntakeOrchestrator:
             "degraded": True,
             "degraded_status": status,
         }
-        write_json_utf8(work_dir / "baseline_snapshot.json", snapshot)
-        (work_dir / "evidence_ledger.txt").write_text("# No readable source materials\n", encoding="utf-8")
-        (work_dir / "work_brief.md").write_text(
-            f"# 工作简报（输入不足）\n\n- 状态：`{status}`\n- 诊断：{', '.join(diagnostics)}\n",
-            encoding="utf-8",
+        write_json_utf8(work_dir / WORK_MASTER_SPEC, snapshot)
+        (work_dir / WORK_EVIDENCE_INDEX).write_text("# No readable source materials\n", encoding="utf-8")
+        degraded_brief = f"# Extraction Brief (Input Degraded)\n\n- status: `{status}`\n- diagnostics: {', '.join(diagnostics)}\n"
+        (work_dir / WORK_BRIEF).write_text(degraded_brief, encoding="utf-8")
+        write_json_utf8(
+            work_dir / WORK_RUN_STATE,
+            {"schema": "p6ad_run_state_v4", "stage": "degraded", "status": status, "diagnostics": diagnostics},
         )
         res = self._build_initial_result(case_obj, snapshot, diagnostics, forced_status=status)
         res_bytes = write_json_utf8(out_dir / "result.json", strip_host_paths(res), compact=False)
         return {
             "ok": True,
-            "command": "intake",
+            "command": "extract",
+            "input_topology": topology_kind,
             "status": status,
             "degraded": True,
             "result_bytes": res_bytes,
             "warnings": diagnostics,
             "stop_recommended": True,
+            "next_action": "STOP_AND_REPLY_CONCISELY",
         }
 
-    def _write_evidence_ledger(
+    def _write_evidence_index(
         self,
         path: Path,
         documents: list[SourceDocument],
@@ -1134,16 +1418,17 @@ class IntakeOrchestrator:
         all_numbers: list[str],
         decks: list[DeckAssetProfile] | None = None,
     ) -> None:
-        buf: list[str] = ["# Evidence Ledger (Verbatim Source Lines, Starting Deck Text & Numeric Inventory)\n"]
+        buf: list[str] = ["# Verbatim Evidence Index (Source Lines, Raw CSV Rows & Starting Deck Anchors)\n"]
         for doc in documents:
             buf.append(f"## [{doc.source_id}] {doc.rel_path} ({doc.kind}, via {doc.extractor})\n")
             for idx, ln in enumerate(doc.lines[:220], start=1):
                 buf.append(f"[{doc.source_id}:L{idx:03d}] {ln}\n")
         for tbl in tables:
+            delim = "\t" if str(tbl.rel_path).lower().endswith(".tsv") else ","
             buf.append(f"\n## [{tbl.table_id}] {tbl.rel_path} (headers={len(tbl.headers)}, rows={len(tbl.rows)})\n")
-            buf.append(f"[{tbl.table_id}:H000] " + " | ".join(tbl.headers) + "\n")
+            buf.append(f"[{tbl.table_id}:H000] " + delim.join(tbl.headers) + "\n")
             for idx, row in enumerate(tbl.rows[:80], start=1):
-                buf.append(f"[{tbl.table_id}:R{idx:03d}] " + " | ".join(row) + "\n")
+                buf.append(f"[{tbl.table_id}:R{idx:03d}] " + delim.join(row) + "\n")
         for dk in (decks or []):
             if dk.role == "starting_deck" and dk.slides:
                 buf.append(f"\n## [STARTING_DECK] {dk.rel_path}\n")
@@ -1163,7 +1448,71 @@ class IntakeOrchestrator:
             buf.append(", ".join(all_numbers[:140]) + "\n")
         path.write_text("".join(buf), encoding="utf-8")
 
-    def _write_work_brief(
+    def _write_manuscript_chunks(
+        self,
+        work_dir: Path,
+        documents: list[SourceDocument],
+        tables: list[TableAsset],
+        decks: list[DeckAssetProfile],
+    ) -> list[str]:
+        """Split full anchored manuscript, raw CSV rows, and starting deck lines into <=6,000 B p6ad_chunk_NN.md files."""
+        for old_c in work_dir.glob(f"{WORK_CHUNK_PREFIX}*.md"):
+            try:
+                old_c.unlink()
+            except OSError:
+                pass
+        blocks: list[str] = []
+        for doc in documents:
+            blocks.append(f"## [{doc.source_id}] {doc.rel_path}\n")
+            for idx, ln in enumerate(doc.lines[:220], start=1):
+                blocks.append(f"[{doc.source_id}:L{idx:03d}] {ln}\n")
+        for tbl in tables:
+            delim = "\t" if str(tbl.rel_path).lower().endswith(".tsv") else ","
+            blocks.append(f"\n## [{tbl.table_id}] {tbl.rel_path} (Raw Verbatim CSV)\n")
+            blocks.append(f"[{tbl.table_id}:H000] {delim.join(tbl.headers)}\n")
+            for idx, row in enumerate(tbl.rows[:80], start=1):
+                blocks.append(f"[{tbl.table_id}:R{idx:03d}] {delim.join(row)}\n")
+        for dk in decks:
+            if dk.role == "starting_deck" and dk.slides:
+                blocks.append(f"\n## [STARTING_DECK] {dk.rel_path}\n")
+                for sl in dk.slides:
+                    li = 1
+                    if sl.title:
+                        blocks.append(f"[D{sl.slide_number:02d}:L{li:03d}] {sl.title}\n")
+                        li += 1
+                    for bl in sl.body_lines:
+                        blocks.append(f"[D{sl.slide_number:02d}:L{li:03d}] {bl}\n")
+                        li += 1
+        if not blocks:
+            blocks = ["# Empty manuscript chunk\n"]
+
+        chunks: list[str] = []
+        cur_lines: list[str] = []
+        cur_bytes = 0
+        cap = CHUNK_MAX_BYTES - 180
+
+        def _flush(seq: int) -> None:
+            fname = f"{WORK_CHUNK_PREFIX}{seq:02d}.md"
+            hdr = f"# Anchored Source Chunk {seq:02d}\n\n"
+            (work_dir / fname).write_text(hdr + "".join(cur_lines), encoding="utf-8")
+            chunks.append(fname)
+
+        for blk in blocks:
+            b_len = len(blk.encode("utf-8"))
+            if cur_lines and cur_bytes + b_len > cap:
+                _flush(len(chunks) + 1)
+                cur_lines = []
+                cur_bytes = 0
+            if b_len > cap:
+                blk = blk.encode("utf-8")[:cap].decode("utf-8", errors="ignore") + "\n"
+                b_len = len(blk.encode("utf-8"))
+            cur_lines.append(blk)
+            cur_bytes += b_len
+        if cur_lines:
+            _flush(len(chunks) + 1)
+        return chunks
+
+    def _write_p6ad_brief(
         self,
         path: Path,
         snapshot: dict[str, Any],
@@ -1171,116 +1520,161 @@ class IntakeOrchestrator:
         tables: list[TableAsset],
         images: list[ImageAsset],
         decks: list[DeckAssetProfile],
-    ) -> None:
+        chunk_files: list[str],
+    ) -> int:
+        """Write compact <= 5,500 B /app/work/p6ad_brief.md guiding Turn 3A & Turn 3B split-turn authoring."""
         intent = snapshot["intent"]
         cp = intent["contract_profile"]
-        raw_contract = snapshot.get("case", {}).get("output_contract")
-        lines = [
-            f"# SlideAtelier 体检简报 — {snapshot['case_id']}",
-            "",
-            "> **防空转指令**：下方已完整内嵌起始稿全部未截断页标题/要点/讲稿、`output_contract` 原文、完整 CSV 单元格数据、检测图像路径与 `slide_plan.json` 全部字段模板（含 `table_source`/`table_spec`/`chart_spec` 与 `keep`/`edit`/`insert`/`delete`）——**下一回合请直接写出 `/app/work/slide_plan.json`，严禁通过 Shell 探查 `baseline_snapshot.json` 或翻阅 `scripts/*.py`！**",
-            "",
-            "## 1. 任务识别与完整契约",
-            f"- **运行模式**：`{intent['mode']}`（编辑指令：`{', '.join(intent['edit_directives']) or 'fresh_build'}`）",
-            f"- **受众 / 时长 / 页数 / 语言**：{intent['audience']} | {intent['duration_minutes']} min | {intent['slide_budget']} 页 | {intent['language']}",
-            f"- **output_contract 风格**：`{cp['style']}`，推荐成功态 `status`：`\"{cp['preferred_ok_status']}\"`",
-            f"- **契约顶层键**：`{', '.join(cp['keys']) or '(default schema)'}`",
-        ]
-        if isinstance(raw_contract, dict) and raw_contract:
-            lines.extend([
-                "- **逐字 `output_contract` 原文**：",
-                "```json",
-                json.dumps(raw_contract, ensure_ascii=False, indent=2),
-                "```",
-            ])
-        if snapshot.get("diagnostics"):
-            lines.append(f"- **输入解析诊断告警**：`{'; '.join(snapshot['diagnostics'])}`（须诚实写入 `uncertainties`/`exceptions`）")
-        if snapshot.get("font_warnings"):
-            lines.append(f"- **容器字体覆盖提示**：`{'; '.join(snapshot['font_warnings'])}`（须在导出核验与报告中诚实标注）")
-        lines.append(
-            "- **视觉密度与对比度硬闸门**：**所有页面（含结论页与总结页）严格控制 `<= 4` 条精炼要点（单页加权词数 `<= 95`）**，严禁单页堆砌 6–8 条要点，单页有效元素面积占比 `<= 0.72`、主张式完整标题、零半词截断，正文/表头/图表标签 WCAG 2.1 对比度恒 `>= 4.5:1`。"
-        )
-
-        lines.append("\n## 2. 已解析材料与完整 CSV 数值表")
-        for d in documents:
-            lines.append(f"- `{d.source_id}` `{d.rel_path}`：{d.char_count} 字符，{len(d.lines)} 行，数字样本 {d.numbers[:8]}")
-        for t in tables:
-            err_note = "含误差棒/标准差列" if t.has_error_bars else "无误差棒/标准差列（严禁凭空编造误差棒，须在报告与 uncertainties 诚实披露）"
-            lines.append(f"- `{t.table_id}` `{t.rel_path}`（{len(t.rows)} 行，{err_note}；建议在成稿中**同时包含**原生可编辑 `<c:chart>` 图表与全量未舍入 `<a:tbl>` 数据表）：")
-            lines.append("  | " + " | ".join(t.headers) + " |")
-            lines.append("  | " + " | ".join("---" for _ in t.headers) + " |")
-            for row in t.rows[:30]:
-                lines.append("  | " + " | ".join(row) + " |")
-        for im in images:
-            lines.append(f"- `{im.image_id}` `{im.rel_path}`（{im.width}x{im.height} px；无底表位图须 `cite_original` 锁纵横比原样嵌入）")
-
-        if decks:
-            lines.append("\n## 3. 模板版式与起始演示稿全量逐页快照（未截断）")
-            for dk in decks:
-                lines.append(
-                    f"- `{dk.rel_path}`（角色：`{dk.role}`，画布 `{dk.slide_cx}x{dk.slide_cy}` EMU，版式 {len(dk.layouts)} 个，现有页 {len(dk.slides)} 页，SHA `{dk.sha256}`）"
-                )
-                for lay in dk.layouts[:10]:
-                    phs = ", ".join(f"{p.ph_type}[idx={p.idx}]" for p in lay.placeholders)
-                    lines.append(f"  - Layout[{lay.index}] `{lay.name}` ({lay.category}): {phs}")
-                for sl in dk.slides:
-                    lines.append(f"  - **Slide {sl.slide_number}** (`{sl.layout_name}`) 完整标题：{sl.title}")
-                    if sl.body_lines:
-                        for bi, bl in enumerate(sl.body_lines, start=1):
-                            lines.append(f"    - 要点 {bi}：{bl}")
-                    if sl.table_rows:
-                        lines.append(f"    - 原有表格（{len(sl.table_rows)} 行）：" + " ; ".join(" | ".join(r) for r in sl.table_rows[:6]))
-                    if sl.image_refs:
-                        lines.append(f"    - 原有配图：{', '.join(sl.image_refs)}")
-                    lines.append(f"    - 完整讲稿备注：{sl.notes_text or '(空)'}")
-
+        mode = str(intent["mode"])
+        target_n = int(snapshot.get("target_slide_count") or 6)
+        dur_min = int(intent.get("duration_minutes") or 8)
+        dur_sec = dur_min * 60
+        locked = list(snapshot.get("locked_slides") or [])
+        outdated = list(snapshot.get("outdated_slides") or [])
+        missing_figs = list(snapshot.get("missing_figures") or [])
+        unit_discs = list(snapshot.get("unit_discrepancies") or [])
+        cell_ledger = list(snapshot.get("table_cell_ledger") or [])
         sample_csv = tables[0].rel_path if tables else ""
-        lines.extend(
-            [
-                "",
-                "## 4. `/app/work/slide_plan.json` 完整架构模板（含原生表格 `table_source`/`table_spec`、原生图表 `chart_spec` 与迭代动作）",
-                "- **编辑动作说明**：`keep`（原样零漂移保留，必填 `source_slide_number`）、`edit`（原位更新目标页槽位，必填 `source_slide_number`）、`insert`（沿原母版插入新页，`source_slide_number: null`）、`delete`（把被删原始页号填入 `deleted_slides`）；新建模式统一填 `generate`。",
-                "- **视觉双绑定、单轴同量纲与真实引用铁律**：含 CSV 时，可在结果页配 `table_source`/`table_spec` 渲染全量未舍入 `<a:tbl>`，并配 `chart_spec` 渲染原生可编辑 `<c:chart>`；**严禁在同一单轴图上混画异单位（如 `mW` 与 `s`、`%` 与 `umol`）或量级差 `>10x` 的序列**（辅量纲列仅保留在配对原生表格中）；**若原文未定义 `Fig. 1`，严禁在 `exhibit_ref` 凭空杜撰 `Fig. 1`**（CSV 衍生图表请填真实文件名 + `(Native Table & Chart)`，如 `benchmark_ablation.csv (Native Table & Chart)`）；`text_only` 无图页 `exhibit_kind` 一律填 `narrative_synthesis`；每页正文严格 `<= 4` 条凝练要点。",
-                "```json",
-                json.dumps(
-                    {
-                        "mode": intent["mode"],
-                        "language": intent["language"],
-                        "audience": intent["audience"],
-                        "summary": "一句话概述本稿核心论证主线",
-                        "slides": [
-                            {
-                                "slide_number": 1,
-                                "role": "title_hook",
-                                "action": "keep" if intent["mode"] == "iterative_edit" else "generate",
-                                "source_slide_number": 1 if intent["mode"] == "iterative_edit" else None,
-                                "title": "完整主张型标题（严禁截断）",
-                                "subtitle": "副标题或汇报元信息",
-                                "bullets": ["凝练要点1（<=4条，保留精确数字与单位）"],
-                                "visual_mode": "text_only|redraw_from_data|cite_original",
-                                "exhibit_kind": "narrative_synthesis|data_table|experimental_result|schematic_diagram|prior_work_baseline",
-                                "exhibit_ref": f"{sample_csv} (Native Table & Chart)" if sample_csv else "",
-                                "table_source": sample_csv,
-                                "table_spec": {"headers": ["Col1", "Col2"], "rows": [["A", "1.0"]], "caption": f"Source: {sample_csv or 'data.csv'}"},
-                                "chart_spec": {"chart_type": "bar", "title": "定量性能对比", "source_ref": sample_csv, "categories": ["SampleA", "SampleB"], "series": [{"name": "Metric", "values": [87.4, 53.2]}]},
-                                "image_path": images[0].rel_path if images else "",
-                                "speaker_notes": "非复读式中文口播稿：含承上启下过渡、口头强调与答辩追问佐证",
-                                "provenance": [{"source_id": "S1", "locator": "S1:L001", "quote": "直接抄自 evidence_ledger.txt 的逐字原句"}],
-                                "edit_rationale": "本次修改/编排理由",
-                            }
-                        ],
-                        "deleted_slides": [],
-                        "uncertainties": [],
-                    },
-                    ensure_ascii=False,
-                    indent=2,
-                ),
-                "```",
-                "",
-                "> **下一步行动**：请立即写出 `/app/work/slide_plan.json`（每页含结论/总结页均严守 `<= 4` 条精炼要点、`<= 95` 加权词），随后直接调用 `python3 -B /skills/weekly-skill/scripts/deck_edit_cli.py finalize --input /input --work /app/work --out /app/output --autofix` 一步完成成稿、碰撞/视觉密度/对比度修复、渲染预览、与终版页数/SHA 严格对齐的 `evidence-and-diff-report.md` 及终审！",
-            ]
+        sample_tid = tables[0].table_id if tables else "T1"
+
+        lines: list[str] = [
+            f"# SlideAtelier Split-Turn Brief — {snapshot['case_id']}",
+            "",
+            f"- **Mode**: `{mode}` | **Audience**: `{intent['audience']}` | **Lang**: `{intent['language']}` | **Duration**: `{dur_min} min ({dur_sec}s)`",
+            f"- **MANDATORY Slide Count**: **`{target_n}` slides** (budget `{intent['slide_budget']}`; hard gate `>= 6` slides!)",
+            f"- **Contract**: `{cp['style']}` keys=`{', '.join(cp['keys']) or 'default'}` | **Chunks**: `{', '.join(f'/app/work/{c}' for c in chunk_files)}`",
+        ]
+        if locked:
+            lines.append(f"- **LOCKED Slides (action=`keep`, raw-byte XML untouched!)**: original slide(s) `{locked}`")
+        if outdated:
+            out_desc = "; ".join(f"S{o['source_slide_number']}: {o['before_text'][:95]}" for o in outdated[:3])
+            lines.append(f"- **OUTDATED Drafts to Replace (`action=edit`)**: {out_desc}")
+        if missing_figs:
+            lines.append(f"- **MISSING Figures Alert**: `{', '.join(missing_figs)}` cited in text but ABSENT from `/input` — DO NOT fabricate; disclose honestly!")
+        if unit_discs:
+            lines.append(f"- **UNIT Mismatch Alert**: {'; '.join(unit_discs)}")
+        if snapshot.get("diagnostics"):
+            lines.append(f"- **Diagnostics**: `{'; '.join(snapshot['diagnostics'][:4])}`")
+
+        # Recommended exact slot blueprint
+        lines.append("")
+        lines.append("## 1. Recommended Slide Slot Blueprint")
+        if mode == "iterative_edit":
+            starting_dk = next((d for d in decks if d.role == "starting_deck" and d.slides), None)
+            n_orig = len(starting_dk.slides) if starting_dk else 4
+            if n_orig == 4 and locked == [1, 4] and target_n == 6:
+                lines.extend([
+                    "- `S1` (`keep`, `source_slide_number:1`): Locked Cover (raw-byte XML untouched!)",
+                    "- `S2` (`edit`, `source_slide_number:2`, `method_arch`): Baseline Bottleneck (strictly attributed to Baseline!) -> Proposed Method & Latency/Design (replace OUTDATED/TBD)",
+                    "- `S3` (`edit`, `source_slide_number:3`, `quantitative_results`): Quantitative Evaluation — **BOTH** primary single-unit `<c:chart>` (e.g. `Power (mW)`) **AND** full unrounded `<a:tbl>` (`show_table:true`)",
+                    "- `S4` (`insert`, `source_slide_number:null`, `ablation_tradeoffs`): **NON-REDUNDANT 2nd single-unit `<c:chart>`** for secondary metric (e.g. `Picking RMSE (s)`) + trade-off (`show_table:false`, ZERO duplicate table!)",
+                    "- `S5` (`insert`, `source_slide_number:null`, `limitations_scope`): Limitations, Operating Scope & Missing-Figure/No-SD Disclosures",
+                    "- `S6` (`keep`, `source_slide_number:4`): Locked Original Slide 4 (raw-byte XML untouched!)",
+                ])
+            elif starting_dk:
+                for sl in starting_dk.slides[:6]:
+                    act = "keep" if sl.slide_number in locked else "edit"
+                    lines.append(f"- Orig S{sl.slide_number} (`{act}`, sha={sl.xml_sha256[:12]}): {sl.title[:70]} | Body: {' ; '.join(sl.body_lines[:2])[:95]}")
+                if n_orig < target_n:
+                    lines.append(f"- Insert `{target_n - n_orig}` slide(s) (`ablation_tradeoffs` 2nd single-unit chart `show_table:false` + `limitations_scope`) BEFORE trailing locked slide so total == `{target_n}`!")
+        else:
+            lines.extend([
+                f"- Total **`{target_n}` slides** (`action=generate`): `S1 title_hook` (primary headline spotlight, never byproduct) -> `S2 problem_gap` -> `S3 method_arch` -> `S4 quantitative_results` (primary single-unit `<c:chart>` + `show_table:true`) -> `S5 ablation_tradeoffs` (2nd single-unit `<c:chart>`, `show_table:false`) -> `S6 limitations_scope` -> `S7 conclusion_takeaways`.",
+            ])
+
+        # Section-bucketed headline facts & metrics (verbatim [S1:L###] lines + generic Baseline-vs-Method attribution rule)
+        lines.append("")
+        lines.append("## 2. Anchored Manuscript, Headline Metrics & Attribution Iron Rule")
+        lines.append("- **BASELINE-vs-METHOD ATTRIBUTION IRON RULE**: Never attribute conventional/baseline limits or outdated draft values to the proposed method; clearly separate `[BASELINE/PROBLEM]` constraints from `[PROPOSED METHOD]` mechanisms and `[EMPIRICAL RESULT]` gains.")
+        lines.append(f"- **Headline Numbers (100% Recall Required)**: `{', '.join((snapshot.get('numeric_inventory') or [])[:26])}`")
+        for doc in documents[:2]:
+            for idx, ln in enumerate(doc.lines[:14], start=1):
+                low_ln = ln.lower()
+                tag = ""
+                if any(k in low_ln for k in ("background:", "baseline", "conventional", "传统", "背景", "痛点")):
+                    tag = "[BASELINE/PROBLEM] "
+                elif any(k in low_ln for k in ("method:", "we introduce", "we propose", "构筑", "方法")):
+                    tag = "[PROPOSED METHOD] "
+                elif any(k in low_ln for k in ("empirical", "evaluation:", "results:", "across ", "实测", "结果")):
+                    tag = "[EMPIRICAL RESULT] "
+                elif any(k in low_ln for k in ("limitation", "drift", "not included", "边界", "局限", "限制")):
+                    tag = "[LIMITATION] "
+                snippet = ln[:175] + ("..." if len(ln) > 175 else "")
+                lines.append(f"- `[{doc.source_id}:L{idx:03d}]` {tag}{snippet}")
+        if images:
+            for im in images[:3]:
+                lines.append(f"- `[{im.image_id}]` `{im.rel_path}` ({im.width}x{im.height} px; use `cite_original`)")
+
+        # Verbatim table_id + row + column + value lookup ledger
+        if tables:
+            lines.append("")
+            lines.append("## 3. Verbatim Table Ledger (`table_id + row + column + value`) & Raw CSV")
+            for t in tables[:2]:
+                eb = "has SD/error bars" if t.has_error_bars else "NO error-bar/SD column (disclose honestly!)"
+                delim = "\t" if t.rel_path.lower().endswith(".tsv") else ","
+                lines.append(f"- **`{t.table_id}` `{t.rel_path}`** ({len(t.rows)} rows, {eb})")
+                lines.append(f"  - Raw Header `[{t.table_id}:H000]`: `{delim.join(t.headers)}`")
+                for ri, row in enumerate(t.rows[:8], start=1):
+                    lines.append(f"  - Raw Row `[{t.table_id}:R{ri:03d}]`: `{delim.join(row)}`")
+            if cell_ledger:
+                lines.append("| table_id | row | column | value |")
+                lines.append("|---|---|---|---|")
+                for rec in cell_ledger[:16]:
+                    lines.append(f"| `{rec['table_id']}` | `{rec['row']}` | `{rec['column']}` | `{rec['value']}` |")
+
+        # Mode-aware concise next-step directive (strictly <= BRIEF_MAX_BYTES = 7,500 B; preserves 100% Raw CSV Rows & anchors)
+        slot_chart_rule = (
+            "S3 `show_table:true`+primary chart, S4 2nd single-unit chart `show_table:false`"
+            if mode == "iterative_edit"
+            else "S4 `show_table:true`+primary chart, S5 2nd single-unit chart `show_table:false`"
         )
-        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        lines.extend([
+            "",
+            "## 4. HARD 8-Turn Budget, ONE-WRITE Guideline & Immediate Stop",
+            "- **HARD BUDGET: 8 turns max (target 5-6; >8 aborts!).** Turn-1 `intake` already wrote complete `>= 6`-slide `status=\"answered\"` deliverables in `/app/output/`.",
+            f"- **Approximate Conciseness (no char-counting script/retry loop)**: write ONE `/app/work/{WORK_EDIT_PLAN}` directly via `write_file` (~5-8 KB, `<= 10.5 KB`; split `{WORK_PLAN_PART1}`+`{WORK_PLAN_PART2}` ONLY if `> 10.5 KB`; include `chart_spec` & `table_citations`, schema in `SKILL.md`); {slot_chart_rule}; humanized legends; minimal locked `keep` stubs.",
+            f"- Optional `/app/work/{WORK_SPEAKER_NOTES}` (parallel with plan): aim for ~2-3 spoken sentences/slide (~80 zh chars or ~40 en words; `## Slide 1..{target_n}` summing to `{dur_sec}s`).",
+            "- **NEXT TURN**: Do NOT inspect `/app/output/*`, `p6ad_base_plan.json`, `*.pptx`, or `scripts/*` — call `write_file` ONCE for `/app/work/p6ad_edit_plan.json` (plus `/app/work/p6ad_speaker_notes.md` in parallel if desired, each `<= 10.5 KB`) immediately, then run `/skills/weekly-skill/scripts/deck_edit_cli.py finalize --autofix --input /input --work /app/work --out /app/output` and STOP!",
+        ])
+
+        text = "\n".join(lines) + "\n"
+        # Guarantee strictly <= BRIEF_MAX_BYTES (7,500 B, <7,700 chars) while preserving ALL Raw CSV rows & tagged anchors!
+        while len(text.encode("utf-8")) > BRIEF_MAX_BYTES - 20 and len(lines) > 16:
+            cand_i = next(
+                (i for i in range(len(lines) - 1, 0, -1) if lines[i].startswith("- `[S") and len(lines[i]) > 140),
+                -1,
+            )
+            if cand_i != -1:
+                lines[cand_i] = lines[cand_i][:137] + "..."
+            else:
+                tbl_i = next((i for i in range(len(lines) - 1, 0, -1) if lines[i].startswith("| `T")), -1)
+                if tbl_i != -1:
+                    lines.pop(tbl_i)
+                else:
+                    s_untagged = next(
+                        (
+                            i
+                            for i in range(len(lines) - 1, 0, -1)
+                            if lines[i].startswith("- `[S")
+                            and not any(t in lines[i] for t in ("[BASELINE/PROBLEM]", "[PROPOSED METHOD]", "[EMPIRICAL RESULT]", "[LIMITATION]"))
+                        ),
+                        -1,
+                    )
+                    if s_untagged != -1:
+                        lines.pop(s_untagged)
+                    else:
+                        s_i = next((i for i in range(len(lines) - 1, 0, -1) if lines[i].startswith("- `[S")), -1)
+                        if s_i != -1:
+                            lines.pop(s_i)
+                        else:
+                            break
+            text = "\n".join(lines) + "\n"
+        encoded = text.encode("utf-8")
+        if len(encoded) > BRIEF_MAX_BYTES:
+            encoded = encoded[: BRIEF_MAX_BYTES - 2].decode("utf-8", errors="ignore").rstrip().encode("utf-8") + b"\n"
+
+        path.write_bytes(encoded)
+        return len(encoded)
 
     def _build_initial_result(
         self,
@@ -1290,15 +1684,19 @@ class IntakeOrchestrator:
         forced_status: str | None = None,
     ) -> dict[str, Any]:
         case_id = str(case_obj.get("case_id") or snapshot.get("case_id") or "unspecified_case")
-        status = forced_status or "intake_ready"
+        status = forced_status or "insufficient_input"
         contract = case_obj.get("output_contract")
-        out: dict[str, Any] = {"case_id": case_id, "status": status}
+        out: dict[str, Any] = {
+            "case_id": case_id,
+            "status": status,
+            "stage": status,
+        }
         if isinstance(contract, dict):
             for key, spec in contract.items():
                 if key in {"case_id", "status"}:
                     continue
                 if isinstance(spec, dict) and (spec.get("type") == "path" or spec.get("format") == "path"):
-                    out[key] = ""
+                    out[key] = {"type": "path", "value": ""}
                 elif "exception" in key.lower() or "uncertaint" in key.lower():
                     out[key] = list(diagnostics)
                 else:

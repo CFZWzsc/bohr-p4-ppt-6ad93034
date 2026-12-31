@@ -1,6 +1,6 @@
 skill:
   name: slide-atelier-workbench
-  version: 2.0.0
+  version: 4.0.0
   entry: SKILL.md
   license: MIT
 
@@ -11,11 +11,11 @@ runtime:
     - name: python-pptx
       role: "Native <p:ph> template inheritance, surgical in-place slide editing, native <a:tbl>/<c:chart> creation (pure-stdlib OOXML ZIP fallback when absent)"
     - name: PyMuPDF (fitz)
-      role: "PDF text + embedded figure extraction and 150 DPI PDF-to-PNG preview rasterization"
+      role: "PDF text + embedded figure extraction (to /app/work/p6ad_extracted_figs) and 150 DPI PDF-to-PNG preview rasterization"
     - name: pypdf
       role: "Secondary PDF text extraction backend"
     - name: Pillow (PIL)
-      role: "Image pixel probing, non-blank preview verification, and XML-driven PNG/PDF fallback renderer"
+      role: "Image pixel probing, non-blank preview verification, and XML-driven CJK-safe PNG/PDF fallback renderer"
   optional_system_binaries:
     - soffice / libreoffice
     - pdftoppm
@@ -27,6 +27,7 @@ package_files:
   modules:
     - scripts/slide_atelier/__init__.py
     - scripts/slide_atelier/context_ingestor.py
+    - scripts/slide_atelier/deterministic_planner.py
     - scripts/slide_atelier/slot_composer.py
     - scripts/slide_atelier/ooxml_inspector.py
     - scripts/slide_atelier/contract_exporter.py
@@ -42,6 +43,15 @@ package_files:
 io_paths:
   input: /input
   work: /app/work
+  work_artifacts:
+    - p6ad_master_spec.json
+    - p6ad_brief.md
+    - p6ad_chunk_01.md
+    - p6ad_evidence_index.txt
+    - p6ad_edit_plan.json
+    - p6ad_speaker_notes.md
+    - p6ad_run_state.json
+    - p6ad_ocr_layer.txt (optional OCR fallback)
   output: /app/output
   outputs:
     - deck.pptx

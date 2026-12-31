@@ -624,6 +624,42 @@ class OoxmlAuditEngine:
             return theme.resolve_solid_fill(bg_pr, theme.theme_colors.get("lt1", "FFFFFF"))
         return theme.resolve_solid_fill(None, theme.theme_colors.get(theme.clr_map.get("bg1", "lt1"), "FFFFFF"))
 
+    @staticmethod
+    def _extract_qa_tail(note: str) -> str:
+        m = re.search(r"(?:Q&A\s*defense\s*:|答辩预案\s*：)\s*(.+)$", note or "", re.I | re.DOTALL)
+        if not m:
+            return ""
+        tail = re.sub(r"\s+", " ", m.group(1)).strip()
+        return tail.lower() if len(tail) >= 18 else ""
+
+    @staticmethod
+    def _is_mid_sentence_note(note: str) -> bool:
+        s = (note or "").strip()
+        if not s:
+            return False
+        if re.search(r"[.!?。！？]$", s):
+            return False
+        return bool(
+            re.search(
+                r"\b(?:in|of|the|a|an|to|for|with|and|or|from|at|by|on|as|that|which|before|after|under|via)\s*$",
+                s,
+                re.I,
+            )
+            or has_mid_word_truncation(s)
+        )
+
+    @staticmethod
+    def _repair_truncated_line(text: str) -> str:
+        s = (text or "").strip()
+        if not s or not has_mid_word_truncation(s):
+            return s
+        # Strip unclosed trailing bracket segment (e.g. "（Fig." or "（合成演")
+        s = re.sub(r"[\(\[（【][^\)\]）】]*$", "", s).strip()
+        # Strip abrupt trailing ellipsis after alphanumeric/CJK char
+        s = re.sub(r"(?:\.\.\.|…)+\s*$", "", s).strip()
+        s = s.rstrip(",;:，；：-—")
+        return s
+
     def _apply_autofix_pass(
         self,
         pptx_path: Path,
@@ -648,6 +684,7 @@ class OoxmlAuditEngine:
             sld_id_lst = pres_root.find(f"{{{NS_P}}}sldIdLst")
             sld_ids = list(sld_id_lst.findall(f"{{{NS_P}}}sldId")) if sld_id_lst is not None else []
             seen_notes: set[str] = set()
+            seen_qa_tails: set[str] = set()
 
             for seq, sld_id in enumerate(sld_ids, start=1):
                 rid = sld_id.attrib.get(qn("r", "id"), "")
@@ -721,7 +758,7 @@ class OoxmlAuditEngine:
                 if dirty:
                     parts[spart] = ET.tostring(sroot, encoding="utf-8", xml_declaration=True)
 
-                # Fix 4: Notes uniqueness & non-duplication
+                # Fix 4: Notes uniqueness, complete-sentence ending, and distinct Q&A tails
                 npart = next((t for rt, t in srels.values() if rt == "notesSlide"), "")
                 if npart and npart in parts:
                     nroot = ET.fromstring(parts[npart])
@@ -729,6 +766,9 @@ class OoxmlAuditEngine:
                     body_lines = [ln for el in elems if el.kind == "sp" and not el.is_footer and el.ph_type not in {"title", "ctrTitle"} for ln in el.text_lines]
                     body_txt = "\n".join(body_lines)
                     title_txt = next((el.text_lines[0] for el in elems if el.ph_type in {"title", "ctrTitle"} and el.text_lines), f"Slide {seq}")
+                    qa_tail = self._extract_qa_tail(ntext)
+                    qa_dup = bool(qa_tail and qa_tail in seen_qa_tails)
+                    mid_cut = self._is_mid_sentence_note(ntext)
                     if (
                         not ntext.strip()
                         or ntext.strip() in seen_notes
@@ -736,17 +776,40 @@ class OoxmlAuditEngine:
                     ):
                         full_title = NotesSynthesizer._clean_phrase(title_txt)
                         is_zh_note = bool(re.search(r"[\u4e00-\u9fff]", full_title + body_txt))
+                        clean_t = NotesSynthesizer._strip_draft_tags(full_title)
                         if is_zh_note:
-                            fresh_note = f"本页（第 {seq} 页）围绕“{full_title}”展开讲解，重点阐释实验证据口径、核心量化结论及其适用边界。"
+                            fresh_note = f"【预计 45 秒】第 {seq} 页讲解重点：结合原文证据阐释“{clean_t}”的核心量化依据。答辩预案：针对第 {seq} 页主张，可直接对照页级溯源表与原始实验数据作答。"
                         else:
-                            fresh_note = f"On Slide {seq}, we examine {full_title}, detailing the experimental methodology, verified metrics, and operating boundaries."
+                            fresh_note = f"[~45s] Slide {seq} talking point: Explain the verified evidence behind {clean_t}. Q&A defense: For Slide {seq} claims, cite the matched evidence locator and unrounded measurements."
                         if fresh_note in seen_notes:
                             fresh_note = f"{fresh_note} (Slide {seq}.)"
                         self._replace_notes_text(nroot, fresh_note)
                         parts[npart] = ET.tostring(nroot, encoding="utf-8", xml_declaration=True)
                         seen_notes.add(fresh_note)
+                        new_tail = self._extract_qa_tail(fresh_note)
+                        if new_tail:
+                            seen_qa_tails.add(new_tail)
+                    elif qa_dup or mid_cut:
+                        is_zh_note = bool(re.search(r"[\u4e00-\u9fff]", ntext))
+                        base_part = re.split(r"(?:Q&A\s*defense\s*:|答辩预案\s*：)", ntext, maxsplit=1, flags=re.I)[0].strip()
+                        base_part = NotesSynthesizer._clean_complete_sentence(base_part, is_zh_note)
+                        clean_t = NotesSynthesizer._strip_draft_tags(NotesSynthesizer._clean_phrase(title_txt))
+                        if is_zh_note:
+                            uniq_qa = f"针对第 {seq} 页“{clean_t[:22]}”，可回溯对应页级证据编号与实测记录回应评审追问。"
+                            repaired = f"{base_part} 答辩预案：{uniq_qa}"
+                        else:
+                            uniq_qa = f"For Slide {seq} ({clean_t[:36]}), reference the matched provenance locator and exact unrounded figures."
+                            repaired = f"{base_part} Q&A defense: {uniq_qa}"
+                        self._replace_notes_text(nroot, repaired)
+                        parts[npart] = ET.tostring(nroot, encoding="utf-8", xml_declaration=True)
+                        seen_notes.add(repaired)
+                        new_tail = self._extract_qa_tail(repaired)
+                        if new_tail:
+                            seen_qa_tails.add(new_tail)
                     else:
                         seen_notes.add(ntext.strip())
+                        if qa_tail:
+                            seen_qa_tails.add(qa_tail)
 
             if pres_dirty:
                 parts["ppt/presentation.xml"] = ET.tostring(pres_root, encoding="utf-8", xml_declaration=True)
@@ -774,6 +837,28 @@ class OoxmlAuditEngine:
         dirty = False
         bg_lum = relative_luminance(el.bg_rgb)
         safe_hex = "1A202C" if bg_lum >= 0.4 else "FFFFFF"
+
+        # 0. Deterministic A12_TEXT_TRUNCATION repair on <a:p> paragraphs (unclosed brackets / mid-word ellipsis)
+        repaired_lines: list[str] = []
+        any_trunc_fixed = False
+        for p_el in el.xml_el.findall(f".//{{{NS_A}}}p"):
+            t_nodes = p_el.findall(f".//{{{NS_A}}}t")
+            p_txt = "".join(t.text or "" for t in t_nodes).strip()
+            if not p_txt:
+                continue
+            if has_mid_word_truncation(p_txt):
+                fixed_p = self._repair_truncated_line(p_txt)
+                if fixed_p and fixed_p != p_txt and t_nodes:
+                    t_nodes[0].text = fixed_p
+                    for extra_t in t_nodes[1:]:
+                        extra_t.text = ""
+                    repaired_lines.append(fixed_p)
+                    any_trunc_fixed = True
+                    dirty = True
+                    continue
+            repaired_lines.append(p_txt)
+        if any_trunc_fixed:
+            el.text_lines = repaired_lines
 
         # 1. Deterministic A06_TEXT_OVERFLOW remediation: font step-down (>=13 pt) + safe box height expansion
         stepdown_sz: int | None = None
@@ -970,6 +1055,7 @@ class OoxmlAuditEngine:
             metrics["slide_count"] = len(sld_ids)
 
             seen_notes: set[str] = set()
+            seen_qa_tails: set[str] = set()
             for seq, sld_id in enumerate(sld_ids, start=1):
                 rid = sld_id.attrib.get(qn("r", "id"), "")
                 spart = pres_rels.get(rid, ("", ""))[1]
@@ -1145,7 +1231,7 @@ class OoxmlAuditEngine:
                                 )
                             )
 
-                # Speaker notes uniqueness & separation check
+                # Speaker notes uniqueness, Q&A distinctiveness, complete-sentence, and separation check
                 npart = next((t for rt, t in srels.values() if rt == "notesSlide"), "")
                 ntext = ""
                 if npart and npart in zf.namelist():
@@ -1154,11 +1240,25 @@ class OoxmlAuditEngine:
                     ln for el in non_footer if el.kind == "sp" and el.ph_type not in {"title", "ctrTitle"} for ln in el.text_lines
                 ]
                 body_joined = "\n".join(body_lines_chk)
-                if not ntext.strip() or ntext.strip() in seen_notes:
+                qa_tail_chk = self._extract_qa_tail(ntext)
+                is_keep_slide = str((bp_by_num.get(seq) or {}).get("action") or "").lower() == "keep"
+                if not ntext.strip():
+                    if not is_keep_slide:
+                        metrics["dup_notes"] += 1
+                        findings.append(AuditFinding("A08_DUP_OR_EMPTY_NOTES", "warning", seq, "Missing or duplicate speaker notes"))
+                elif ntext.strip() in seen_notes:
                     metrics["dup_notes"] += 1
                     findings.append(AuditFinding("A08_DUP_OR_EMPTY_NOTES", "warning", seq, "Missing or duplicate speaker notes"))
                 else:
                     seen_notes.add(ntext.strip())
+                    if qa_tail_chk and qa_tail_chk in seen_qa_tails:
+                        metrics["dup_notes"] += 1
+                        findings.append(AuditFinding("A08_DUP_QA_NOTES", "warning", seq, "Repeated Q&A defense block across slides"))
+                    elif self._is_mid_sentence_note(ntext):
+                        metrics["dup_notes"] += 1
+                        findings.append(AuditFinding("A08_TRUNCATED_NOTES", "warning", seq, "Speaker note ends mid-sentence"))
+                    if qa_tail_chk:
+                        seen_qa_tails.add(qa_tail_chk)
                     if NotesSynthesizer.is_too_similar_to_body(ntext, body_joined, body_lines_chk):
                         metrics["notes_body_copy_violations"] += 1
                         findings.append(AuditFinding("A08_NOTES_COPY_BODY", "warning", seq, "Speaker notes overly overlap slide body text"))
@@ -1225,10 +1325,89 @@ class OoxmlAuditEngine:
         except Exception:  # noqa: BLE001
             return False
 
+    @staticmethod
+    def _parse_chart_xml_data(raw_xml: bytes) -> dict[str, Any]:
+        """Extract chart type, title, category labels, and exact series values directly from ppt/charts/chartN.xml."""
+        try:
+            croot = ET.fromstring(raw_xml)
+        except ET.ParseError:
+            return {}
+        is_line = (
+            croot.find(f".//{{{NS_C}}}lineChart") is not None
+            or croot.find(f".//{{{NS_C}}}scatterChart") is not None
+            or croot.find(f".//{{{NS_C}}}areaChart") is not None
+        )
+        chart_type = "line" if is_line else "bar"
+        title_parts = [
+            "".join(t.text or "" for t in p.findall(f".//{{{NS_A}}}t")).strip()
+            for p in croot.findall(f".//{{{NS_C}}}title//{{{NS_A}}}p")
+        ]
+        chart_title = " ".join(tp for tp in title_parts if tp).strip()
+
+        categories: list[str] = []
+        series_out: list[dict[str, Any]] = []
+        for ser_i, ser in enumerate(croot.findall(f".//{{{NS_C}}}ser")):
+            # Series name
+            s_name = ""
+            tx_pts = ser.findall(f"{{{NS_C}}}tx//{{{NS_C}}}v")
+            if tx_pts and tx_pts[0].text:
+                s_name = tx_pts[0].text.strip()
+            if not s_name:
+                s_name = f"Series {ser_i + 1}"
+
+            # Categories (capture from first series that provides cat or xVal)
+            if not categories:
+                cat_pairs: list[tuple[int, str]] = []
+                cat_pts = ser.findall(f"{{{NS_C}}}cat//{{{NS_C}}}pt") or ser.findall(f"{{{NS_C}}}xVal//{{{NS_C}}}pt")
+                for pt in cat_pts:
+                    vel = pt.find(f"{{{NS_C}}}v")
+                    if vel is not None and vel.text is not None:
+                        try:
+                            idx = int(pt.attrib.get("idx", str(len(cat_pairs))))
+                        except ValueError:
+                            idx = len(cat_pairs)
+                        cat_pairs.append((idx, vel.text.strip()))
+                cat_pairs.sort(key=lambda pair: pair[0])
+                categories = [lbl for _, lbl in cat_pairs]
+
+            # Values (val or yVal)
+            val_pairs: list[tuple[int, float, str]] = []
+            val_pts = ser.findall(f"{{{NS_C}}}val//{{{NS_C}}}pt") or ser.findall(f"{{{NS_C}}}yVal//{{{NS_C}}}pt")
+            for pt in val_pts:
+                vel = pt.find(f"{{{NS_C}}}v")
+                if vel is not None and vel.text is not None:
+                    raw_s = vel.text.strip()
+                    try:
+                        fval = float(raw_s)
+                        idx = int(pt.attrib.get("idx", str(len(val_pairs))))
+                        val_pairs.append((idx, fval, raw_s))
+                    except ValueError:
+                        continue
+            val_pairs.sort(key=lambda pair: pair[0])
+            if val_pairs:
+                series_out.append(
+                    {
+                        "name": s_name,
+                        "values": [v for _, v, _ in val_pairs],
+                        "raw_values": [rs for _, _, rs in val_pairs],
+                    }
+                )
+
+        if not categories and series_out:
+            first_ser = series_out[0]
+            categories = [f"C{i + 1}" for i in range(len(first_ser["values"]))]
+        return {
+            "chart_type": chart_type,
+            "title": chart_title,
+            "categories": categories,
+            "series": series_out,
+        }
+
     def extract_render_scene(self, pptx_path: Path) -> dict[str, Any]:
-        """Extract resolved canvas size, theme palette, and per-slide visual items for preview rendering."""
+        """Extract resolved canvas size, theme palette, chart XML series data, and media refs for preview rendering."""
         scenes: list[dict[str, Any]] = []
         with zipfile.ZipFile(pptx_path, "r") as zf:
+            names_set = set(zf.namelist())
             resolver = XfrmChainResolver(zf)
             theme = self._parse_theme_from_zip(zf)
             pres_rels = _read_rels_map(zf, "ppt/presentation.xml")
@@ -1241,30 +1420,44 @@ class OoxmlAuditEngine:
             for seq, sld_id in enumerate(sld_ids, start=1):
                 rid = sld_id.attrib.get(qn("r", "id"), "")
                 spart = pres_rels.get(rid, ("", ""))[1]
-                if not spart or spart not in zf.namelist():
+                if not spart or spart not in names_set:
                     continue
                 sroot = ET.fromstring(zf.read(spart))
                 srels = _read_rels_map(zf, spart)
                 lpart = next((t for rt, t in srels.values() if rt == "slideLayout"), "")
                 bg = self._resolve_slide_bg(sroot, theme)
                 elems = self._collect_scene_elements(sroot, lpart, resolver, theme, bg)
+                rendered_elems: list[dict[str, Any]] = []
+                for e in elems:
+                    if e.is_footer:
+                        continue
+                    item_dict: dict[str, Any] = {
+                        "kind": e.kind,
+                        "ph_type": e.ph_type,
+                        "box": e.box.to_dict(),
+                        "text_lines": e.text_lines,
+                        "table_rows": e.table_rows,
+                        "min_font_pt": e.min_font_pt,
+                    }
+                    if e.kind == "chart":
+                        c_el = e.xml_el.find(f".//{{{NS_C}}}chart")
+                        c_rid = c_el.attrib.get(qn("r", "id"), "") if c_el is not None else ""
+                        c_part = srels.get(c_rid, ("", ""))[1]
+                        if c_part and c_part in names_set:
+                            item_dict["chart_data"] = self._parse_chart_xml_data(zf.read(c_part))
+                    elif e.kind == "pic":
+                        blip = e.xml_el.find(f".//{{{NS_A}}}blip")
+                        b_rid = blip.attrib.get(qn("r", "embed"), "") if blip is not None else ""
+                        m_part = srels.get(b_rid, ("", ""))[1]
+                        if m_part and m_part in names_set:
+                            item_dict["media_part"] = m_part
+                    rendered_elems.append(item_dict)
                 scenes.append(
                     {
                         "slide_number": seq,
                         "bg_rgb": bg,
                         "accent_rgb": _hex_to_rgb(theme.theme_colors.get("accent1", "1B365D")),
-                        "elements": [
-                            {
-                                "kind": e.kind,
-                                "ph_type": e.ph_type,
-                                "box": e.box.to_dict(),
-                                "text_lines": e.text_lines,
-                                "table_rows": e.table_rows,
-                                "min_font_pt": e.min_font_pt,
-                            }
-                            for e in elems
-                            if not e.is_footer
-                        ],
+                        "elements": rendered_elems,
                     }
                 )
         return {"slide_cx": sld_cx, "slide_cy": sld_cy, "slides": scenes}
